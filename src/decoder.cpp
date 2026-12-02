@@ -348,9 +348,10 @@ DecodedInstruction decode_allegrex(std::uint32_t word) {
         d.kind = OpcodeKind::Bgtzl;
         d.mnemonic = "bgtzl";
         break;
+    case 0x08: // MIPS addi (emitted by ARMIPS translation hooks; user-mode offset addition)
     case 0x09:
         d.kind = OpcodeKind::Addiu;
-        d.mnemonic = "addiu";
+        d.mnemonic = (op == 0x08u) ? "addi" : "addiu";
         break;
     case 0x0A:
         d.kind = OpcodeKind::Slti;

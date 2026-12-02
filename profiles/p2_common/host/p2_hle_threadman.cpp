@@ -92,6 +92,39 @@ void register_threads(HleRegistrar &hle) {
         else
             kernel().finish(ctx, as_unsigned(thread->exit_status));
     });
+    hle.bind("ThreadManForUser", 0x17C1684Eu, "sceKernelReferThreadStatus", [](Runtime &rt, AllegrexContext &ctx) {
+        const SceUID arg_uid = as_signed(arg(ctx, 0));
+        const SceUID uid = arg_uid == 0 ? kernel().current_uid() : arg_uid;
+        const Thread *thread = kernel().find_thread(uid);
+        if (thread == nullptr) {
+            kernel().finish(ctx, error::kUnknownThid);
+            return;
+        }
+        const std::uint32_t out = arg(ctx, 1);
+        if (out != 0u) {
+            const std::uint32_t sz = std::min<std::uint32_t>(rt.memory().load32(out), 108u);
+            for (std::uint32_t i = 4u; i < sz; ++i) rt.memory().store8(out + i, 0u);
+            if (sz >= 36u) write_cstring(rt.memory(), out + 4u, thread->name, 32u);
+            if (sz >= 40u) rt.memory().store32(out + 36u, thread->attributes);
+            std::uint32_t psp_status = 0x10u; // Stopped/Dormant
+            if (thread->status == ThreadStatus::Running) psp_status = 0x01u;
+            else if (thread->status == ThreadStatus::Ready) psp_status = 0x02u;
+            else if (thread->status == ThreadStatus::Waiting) psp_status = 0x04u;
+            else if (thread->status == ThreadStatus::Dead) psp_status = 0x20u;
+            if (sz >= 44u) rt.memory().store32(out + 40u, psp_status);
+            if (sz >= 48u) rt.memory().store32(out + 44u, thread->entry);
+            if (sz >= 52u) rt.memory().store32(out + 48u, thread->stack_bottom);
+            if (sz >= 56u) rt.memory().store32(out + 52u, thread->stack_size);
+            if (sz >= 60u) rt.memory().store32(out + 56u, thread->gp);
+            if (sz >= 64u) rt.memory().store32(out + 60u, thread->initial_priority);
+            if (sz >= 68u) rt.memory().store32(out + 64u, thread->priority);
+            if (sz >= 72u) rt.memory().store32(out + 68u, static_cast<std::uint32_t>(thread->wait.type));
+            if (sz >= 76u) rt.memory().store32(out + 72u, as_unsigned(thread->wait.object));
+            if (sz >= 80u) rt.memory().store32(out + 76u, thread->wakeup_count);
+            if (sz >= 84u) rt.memory().store32(out + 80u, as_unsigned(thread->exit_status));
+        }
+        kernel().finish(ctx, 0u);
+    });
 
     const auto sleep_cb = [](Runtime &, AllegrexContext &ctx) {
         Thread *thread = kernel().current_thread();
