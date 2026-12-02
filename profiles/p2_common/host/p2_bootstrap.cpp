@@ -1,4 +1,5 @@
 #include "p2_bootstrap.hpp"
+#include "p2_discord_rpc.hpp"
 #include "p2_hle.hpp"
 #include "p2_kernel.hpp"
 #include "p2_sdl_host.hpp"
@@ -187,6 +188,9 @@ int run_bootstrap(const ProfileIdentity &identity, int argc, char **argv) {
 
         const bool headless = std::getenv("P2_HEADLESS") != nullptr;
         (void)sdl_host().initialize(identity.title, static_cast<double>(identity.sim_hz), runtime.memory(), headless);
+        if (!headless) {
+            discord_presence().start(identity.discord_app_id, identity.title, identity.discord_large_image);
+        }
 
         HleRegistrar hle(runtime);
         register_sysmem(hle);

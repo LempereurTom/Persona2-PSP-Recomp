@@ -3,12 +3,14 @@
 int main(int argc, char **argv) {
     const p2_psp::ProfileIdentity identity{
         .id = "p2ep",
-        .title = "Persona 2: Eternal Punishment (PSP)",
+        .title = "Persona 2: Eternal Punishment",
         .disc_id = "NPJH-50581",
         .save_id = "NPJH50581",
         .ram_mb = 64u,
         .sim_hz = 30u,
         .skip_install_data = true,
+        .discord_app_id = "",
+        .discord_large_image = "p2ep_cover",
     };
     return p2_psp::run_bootstrap(identity, argc, argv);
 }

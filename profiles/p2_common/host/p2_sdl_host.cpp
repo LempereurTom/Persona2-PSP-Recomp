@@ -1,4 +1,5 @@
 #include "p2_sdl_host.hpp"
+#include "p2_discord_rpc.hpp"
 
 #if defined(P2_HAS_SDL3)
 #include <SDL3/SDL.h>
@@ -33,7 +34,7 @@ constexpr std::array<ResolutionPreset, 6> kResolutions{{
     {2560, 1440, "2560x1440 (1440p QHD)"},
 }};
 
-constexpr int kMenuItemCount = 13;
+constexpr int kMenuItemCount = 14;
 
 constexpr std::array<const char *, kMenuItemCount> kMenuLabels{{
     "Resolution",
@@ -47,12 +48,13 @@ constexpr std::array<const char *, kMenuItemCount> kMenuLabels{{
     "FPS Overlay",
     "Audio Volume",
     "Mute Audio",
+    "Discord RPC",
     "Reset Defaults",
     "Resume Game",
 }};
 
 constexpr float kPanelW = 418.0f;
-constexpr float kPanelH = 248.0f;
+constexpr float kPanelH = 262.0f;
 
 [[nodiscard]] int wrap_index(int val, int delta, int count) noexcept {
     const int next = (val + delta) % count;
@@ -221,7 +223,8 @@ void SdlHost::load_config() {
         const auto eq = line.find('=');
         if (eq == std::string::npos) continue;
         const std::string key = trim_copy(line.substr(0u, eq));
-        const int val = std::atoi(trim_copy(line.substr(eq + 1u)).c_str());
+        const std::string val_str = trim_copy(line.substr(eq + 1u));
+        const int val = std::atoi(val_str.c_str());
         if (key == "resolution_index") settings_.resolution_index = std::clamp(val, 0, static_cast<int>(kResolutions.size()) - 1);
         else if (key == "fullscreen") settings_.fullscreen = (val != 0);
         else if (key == "scaling_mode") settings_.scaling_mode = std::clamp(val, 0, 2);
@@ -233,6 +236,8 @@ void SdlHost::load_config() {
         else if (key == "show_fps_hud") settings_.show_fps_hud = (val != 0);
         else if (key == "master_volume") settings_.master_volume = std::clamp(val, 0, 100);
         else if (key == "muted") settings_.muted = (val != 0);
+        else if (key == "discord_rpc") settings_.discord_rpc = (val != 0);
+        else if (key == "discord_app_id") settings_.discord_app_id = val_str;
     }
 }
 
@@ -260,7 +265,9 @@ void SdlHost::save_config() const {
         << "vsync=" << (settings_.vsync ? 1 : 0) << "\n"
         << "show_fps_hud=" << (settings_.show_fps_hud ? 1 : 0) << "\n"
         << "master_volume=" << settings_.master_volume << "\n"
-        << "muted=" << (settings_.muted ? 1 : 0) << "\n";
+        << "muted=" << (settings_.muted ? 1 : 0) << "\n"
+        << "discord_rpc=" << (settings_.discord_rpc ? 1 : 0) << "\n"
+        << "discord_app_id=" << settings_.discord_app_id << "\n";
 }
 
 void SdlHost::apply_framerate_setting() {
@@ -308,6 +315,8 @@ void SdlHost::apply_window_and_graphics(bool resize_window) {
     }
     set_master_volume(settings_.master_volume);
     set_muted(settings_.muted || (std::getenv("P2_MUTE") != nullptr));
+    discord_presence().set_app_id(settings_.discord_app_id);
+    discord_presence().set_enabled(settings_.discord_rpc);
     update_title();
 #endif
 }
@@ -449,6 +458,7 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
 }
 
 void SdlHost::shutdown() {
+    discord_presence().shutdown();
     input_.shutdown();
 #if defined(P2_HAS_SDL3)
     if (audio_stream_ != nullptr) {
@@ -519,10 +529,13 @@ void SdlHost::adjust_menu_item(int index, int delta) {
         settings_.muted = !settings_.muted;
         break;
     case 11:
+        settings_.discord_rpc = !settings_.discord_rpc;
+        break;
+    case 12:
         settings_ = DisplaySettings{};
         resize_win = true;
         break;
-    case 12:
+    case 13:
         settings_open_ = false;
         eat_game_input_ = true;
         changed = false;
@@ -539,7 +552,7 @@ void SdlHost::adjust_menu_item(int index, int delta) {
 }
 
 void SdlHost::activate_menu_item(int index) {
-    if (index == 12) {
+    if (index == 13) {
         settings_open_ = false;
         eat_game_input_ = true;
         return;
@@ -597,7 +610,7 @@ void SdlHost::handle_overlay_mouse_click(float win_x, float win_y) {
         const float y = m.row_y0 + static_cast<float>(i) * m.row_step;
         if (point_in_rect(lx, ly, m.row_x, y, m.row_w, m.row_h)) {
             menu_cursor_ = i;
-            if (i < 11) {
+            if (i < 12) {
                 const float mid = m.row_x + 290.0f;
                 adjust_menu_item(i, (lx >= m.row_x + 170.0f && lx < mid) ? -1 : 1);
             } else {
@@ -910,9 +923,12 @@ void SdlHost::render_overlay() {
             std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.muted ? "Muted" : "Active");
             break;
         case 11:
-            std::snprintf(val_buf, sizeof(val_buf), "[Restore Defaults]");
+            std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.discord_rpc ? "Active" : "Off");
             break;
         case 12:
+            std::snprintf(val_buf, sizeof(val_buf), "[Restore Defaults]");
+            break;
+        case 13:
             std::snprintf(val_buf, sizeof(val_buf), "[Save & Back]");
             break;
         default:
@@ -1142,6 +1158,17 @@ void SdlHost::update_title() {
         sim_tag, fsr_tag, win_w, win_h, input_.active_controller_summary().c_str(),
         input_.mouse_analog_enabled() ? " [MouseStick]" : "");
     SDL_SetWindowTitle(window_, buf);
+
+    const char *fg_tag = settings_.frame_gen == 1 ? "Motion FG" : (settings_.frame_gen == 2 ? "Blend FG" : "Native");
+    char rpc_state[128];
+    if (settings_open_) {
+        std::snprintf(rpc_state, sizeof(rpc_state), "In Settings Menu (%s)", framerate_title_tag(settings_.framerate_mode));
+    } else {
+        std::snprintf(rpc_state, sizeof(rpc_state), "%s | %s%s | %s",
+            framerate_title_tag(settings_.framerate_mode), fg_tag, fsr_tag, sim_tag);
+    }
+    discord_presence().update_activity(base_title_, rpc_state,
+        std::to_string(win_w) + "x" + std::to_string(win_h) + " PC Port");
 #endif
 }
 

@@ -18,6 +18,7 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
         "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
         "${P2_COMMON_HOST_DIR}/p2_sdl_host.cpp")
     target_include_directories(${target_name} PRIVATE "${P2_COMMON_HOST_DIR}")

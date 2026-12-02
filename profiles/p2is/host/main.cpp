@@ -3,12 +3,14 @@
 int main(int argc, char **argv) {
     const p2_psp::ProfileIdentity identity{
         .id = "p2is",
-        .title = "Persona 2: Innocent Sin (PSP)",
+        .title = "Persona 2: Innocent Sin",
         .disc_id = "ULUS-10584",
         .save_id = "ULUS10584",
         .ram_mb = 64u,
         .sim_hz = 30u,
         .skip_install_data = true,
+        .discord_app_id = "",
+        .discord_large_image = "p2is_cover",
     };
     return p2_psp::run_bootstrap(identity, argc, argv);
 }

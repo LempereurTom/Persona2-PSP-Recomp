@@ -70,6 +70,8 @@ private:
         bool show_fps_hud{true};
         int master_volume{100};
         bool muted{false};
+        bool discord_rpc{true};
+        std::string discord_app_id;
     };
 
     void load_config();

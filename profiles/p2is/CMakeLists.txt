@@ -51,9 +51,12 @@ endif()
 
 include("${P2_COMMON_DIR}/cmake/p2_host.cmake")
 
-add_executable(Yakumo
-    host/main.cpp
-    $<TARGET_OBJECTS:p2is_generated>)
+set(P2IS_HOST_SOURCES host/main.cpp $<TARGET_OBJECTS:p2is_generated>)
+if(WIN32 AND EXISTS "${P2IS_PROFILE_DIR}/host/p2is.rc")
+    list(APPEND P2IS_HOST_SOURCES host/p2is.rc)
+endif()
+
+add_executable(Yakumo ${P2IS_HOST_SOURCES})
 p2_configure_host_target(Yakumo)
 target_include_directories(Yakumo PRIVATE
     "${P2IS_PROFILE_DIR}/host")
