@@ -1177,17 +1177,16 @@ void emit_target(std::ostringstream &body, std::uint32_t target, const std::set<
     const char *indent, std::uint32_t executable_base = 0u, std::uint32_t unit_span_bytes = 0u,
     const std::map<std::uint32_t, std::uint16_t> *direct_entry_ids = nullptr,
     const std::set<std::uint32_t> *import_stubs = nullptr, const std::set<std::uint32_t> *unit_indices = nullptr) {
-    if (labels.contains(target)) {
-        body << indent << "goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
+    // A fixed J/JAL to a PSP import must return to the outer dispatcher BEFORE
+    // checking intra-unit labels, because units covering `.sceStub.text` contain
+    // stub labels too and jumping locally would bypass HLE overrides.
+    if (import_stubs != nullptr && import_stubs->contains(target)) {
+        body << indent << "ctx.pc = " << psprecomp::hex32(target) << "u; return;\n";
         return;
     }
 
-    // A fixed J/JAL to a PSP import must return to the outer dispatcher.
-    // Trying the generated-unit chain first is guaranteed to fail because import
-    // registration deliberately poisons/replaces that exact PC, and these stubs
-    // are frequently hot in real titles. Emit the minimal correct handoff directly.
-    if (import_stubs != nullptr && import_stubs->contains(target)) {
-        body << indent << "ctx.pc = " << psprecomp::hex32(target) << "u; return;\n";
+    if (labels.contains(target)) {
+        body << indent << "goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
         return;
     }
 
@@ -1246,7 +1245,10 @@ std::string emit_function_source(
     if (dense_dispatch) {
         std::map<std::uint32_t, std::uint32_t> id_by_label;
         std::uint32_t next_id = 1u;
-        for (const auto label : function.entry_labels) id_by_label[label] = next_id++;
+        for (const auto label : function.entry_labels) {
+            if (function.import_stubs != nullptr && function.import_stubs->contains(label)) continue;
+            id_by_label[label] = next_id++;
+        }
 
         body << "static const std::uint16_t " << table_name << "[" << (dense_span / 4u) << "] = {";
         for (std::uint32_t offset = 0u; offset < dense_span; offset += 4u) {
@@ -1272,7 +1274,10 @@ std::string emit_function_source(
             << "    }\n"
             << "    switch (entry_id) {\n";
         for (const auto label : function.entry_labels) {
-            body << "    case " << id_by_label[label] << "u: goto L_" << psprecomp::hex32(label).substr(2) << ";\n";
+            const auto id_it = id_by_label.find(label);
+            if (id_it != id_by_label.end()) {
+                body << "    case " << id_it->second << "u: goto L_" << psprecomp::hex32(label).substr(2) << ";\n";
+            }
         }
         body << "    default:\n"
              << "        if (local_transfers == 0u) rt.unsupported(ctx.pc, 0u, \"invalid internal function entry\");\n"
@@ -1297,6 +1302,7 @@ std::string emit_function_source(
             << "LOCAL_DISPATCH:\n"
             << "    switch (ctx.pc) {\n";
         for (const auto label : function.entry_labels) {
+            if (function.import_stubs != nullptr && function.import_stubs->contains(label)) continue;
             body << "    case " << psprecomp::hex32(label) << "u: goto L_" << psprecomp::hex32(label).substr(2)
                  << ";\n";
         }
@@ -1368,10 +1374,18 @@ std::string emit_function_source(
                         body << "    ctx.set_gpr(31, " << psprecomp::hex32(pc + 8u) << "u);\n";
                     }
                     body << emit_regular(slot, pc + 4u);
+                    const bool target_is_import =
+                        function.import_stubs != nullptr && function.import_stubs->contains(target);
                     if (decoded.kind == psprecomp::OpcodeKind::J) {
                         emit_target(body, target, function.entry_labels, "    ", function.executable_base,
                             function.unit_span_bytes, function.direct_entry_ids, function.import_stubs,
                             function.unit_indices);
+                    } else if (target_is_import) {
+                        // PSP import stubs must always return to the outer dispatcher so HLE runs,
+                        // even when the stub address sits inside this same generated unit.
+                        body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n"
+                             << "    return;\n";
+                        break;
                     } else if (function.entry_labels.contains(target)) {
                         // Fixed same-unit JAL: the destination is already a C++
                         // label. Going through ctx.pc + LOCAL_DISPATCH needlessly
@@ -1386,19 +1400,9 @@ std::string emit_function_source(
                             body << "    goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
                         }
                     } else {
-                        // Cross-unit call. PSP import stubs are deliberate outer-
-                        // dispatcher boundaries; do not pay a guaranteed-failing
-                        // generated-unit chain attempt before reaching them.
-                        const std::uint32_t return_pc = pc + 8u;
-                        const bool target_is_import =
-                            function.import_stubs != nullptr && function.import_stubs->contains(target);
-                        if (target_is_import) {
-                            body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n"
-                                 << "    return;\n";
-                            break;
-                        }
-                        // Otherwise run the callee inline and resume locally only
+                        // Cross-unit call. Run the callee inline and resume locally only
                         // if it came back to our return address.
+                        const std::uint32_t return_pc = pc + 8u;
                         const bool direct_unit = function.unit_span_bytes != 0u && target >= function.executable_base &&
                             (function.unit_indices == nullptr ||
                                 function.unit_indices->contains(

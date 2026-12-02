@@ -47,6 +47,8 @@ overlay_*.bin
 # The MHP3rd AOT corpora are derived from the user's executable
 /profiles/mhp3rd/generated/
 /profiles/mhp3rd/overlays/
+/profiles/p2is/generated/
+/profiles/p2ep/generated/
 
 # Local dumps next to the repository root
 /dump/

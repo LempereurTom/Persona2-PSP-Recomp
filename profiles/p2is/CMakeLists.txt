@@ -1,0 +1,69 @@
+set(P2IS_PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+set(P2_COMMON_DIR "${PROJECT_SOURCE_DIR}/profiles/p2_common")
+
+file(GLOB P2IS_GENERATED CONFIGURE_DEPENDS "${P2IS_PROFILE_DIR}/generated/*.cpp")
+if(P2IS_GENERATED)
+    list(LENGTH P2IS_GENERATED P2IS_GENERATED_COUNT)
+    message(STATUS "p2is: ${P2IS_GENERATED_COUNT} generated AOT units")
+    if(MSVC)
+        if(PSPRECOMP_GENERATED_OPT_LEVEL STREQUAL "g")
+            set(P2IS_GENERATED_OPTIONS "/O1;/Ob0;/bigobj")
+        else()
+            set(P2IS_GENERATED_OPTIONS "/O${PSPRECOMP_GENERATED_OPT_LEVEL};/Ob0;/bigobj")
+        endif()
+    else()
+        set(P2IS_GENERATED_OPTIONS "-O${PSPRECOMP_GENERATED_OPT_LEVEL};-g0")
+    endif()
+    set_source_files_properties(${P2IS_GENERATED} PROPERTIES COMPILE_OPTIONS "${P2IS_GENERATED_OPTIONS}")
+    if(NOT MSVC AND NOT PSPRECOMP_GENERATED_OPT_LEVEL STREQUAL "0")
+        foreach(_hot_unit IN ITEMS
+            0000 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011
+            0018 0024 0049 0050 0051 0106 0108 0136 0139 0142 0202 0207 0209 0210)
+            set(_hot_file "${P2IS_PROFILE_DIR}/generated/generated_unit_${_hot_unit}.cpp")
+            if(EXISTS "${_hot_file}")
+                set_source_files_properties("${_hot_file}" PROPERTIES COMPILE_OPTIONS "-O2;-g0")
+            endif()
+        endforeach()
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${P2IS_GENERATED})
+else()
+    message(STATUS "p2is: no generated AOT units yet; linking stub (run profiles/p2is/scripts/generate.ps1 once EBOOT.ELF is ready)")
+    set(P2IS_GENERATED host/generated_stub.cpp)
+endif()
+
+add_library(p2is_generated OBJECT ${P2IS_GENERATED})
+target_include_directories(p2is_generated PRIVATE
+    "${PROJECT_SOURCE_DIR}/include"
+    "${P2IS_PROFILE_DIR}/generated")
+set_target_properties(p2is_generated PROPERTIES JOB_POOL_COMPILE psprecomp_generated)
+
+option(P2IS_RENDERER "Enable SDL3 + Vulkan renderer checks" ON)
+if(P2IS_RENDERER)
+    find_package(SDL3 QUIET)
+    find_package(Vulkan QUIET)
+    find_program(P2IS_GLSLANG NAMES glslangValidator glslang)
+    if(SDL3_FOUND AND Vulkan_FOUND AND P2IS_GLSLANG)
+        message(STATUS "p2is: SDL3 + Vulkan + glslang detected (ready for renderer integration)")
+    else()
+        message(STATUS "p2is: building headless bootstrap (SDL3=${SDL3_FOUND}, Vulkan=${Vulkan_FOUND}, glslang=${P2IS_GLSLANG})")
+    endif()
+endif()
+
+include("${P2_COMMON_DIR}/cmake/p2_host.cmake")
+
+add_executable(Yakumo
+    host/main.cpp
+    $<TARGET_OBJECTS:p2is_generated>)
+p2_configure_host_target(Yakumo)
+target_include_directories(Yakumo PRIVATE
+    "${P2IS_PROFILE_DIR}/host")
+target_link_libraries(Yakumo PRIVATE psprecomp_core)
+set_target_properties(Yakumo PROPERTIES
+    OUTPUT_NAME p2is
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    ENABLE_EXPORTS TRUE
+    WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
+
+if(PSPRECOMP_BUILD_TESTS AND PSPRECOMP_BUILD_PROFILE_TESTS)
+    add_test(NAME p2is_bootstrap_smoke COMMAND Yakumo --smoke)
+endif()

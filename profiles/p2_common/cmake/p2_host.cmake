@@ -1,0 +1,84 @@
+set(P2_COMMON_HOST_DIR "${PROJECT_SOURCE_DIR}/profiles/p2_common/host")
+
+function(p2_configure_host_target target_name)
+    target_sources(${target_name} PRIVATE
+        "${P2_COMMON_HOST_DIR}/p2_bootstrap.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_kernel.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_iso.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_sysmem.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_threadman.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_system.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_io.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_media.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_utility.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_audio_codecs.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_sas_core.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_input.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_sdl_host.cpp")
+    target_include_directories(${target_name} PRIVATE "${P2_COMMON_HOST_DIR}")
+    target_compile_definitions(${target_name} PRIVATE
+        P2_DEFAULT_NIDS_CSV="${PROJECT_SOURCE_DIR}/configs/nids.csv")
+
+    if(WIN32)
+        # Launch as a native Windows GUI app so Explorer double-clicks never pop a CMD window.
+        set_target_properties(${target_name} PROPERTIES WIN32_EXECUTABLE TRUE)
+        if(MSVC)
+            target_link_options(${target_name} PRIVATE "/STACK:67108864" "/ENTRY:mainCRTStartup")
+        else()
+            target_link_options(${target_name} PRIVATE "-Wl,--stack,67108864")
+            if(MINGW)
+                # Keep Windows executables standalone outside MSYS2 shells.
+                target_link_options(${target_name} PRIVATE
+                    "-static-libgcc"
+                    "-static-libstdc++")
+                get_filename_component(_p2_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+                if(EXISTS "${_p2_mingw_bin}/libwinpthread-1.dll")
+                    add_custom_command(TARGET ${target_name} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "${_p2_mingw_bin}/libwinpthread-1.dll"
+                            $<TARGET_FILE_DIR:${target_name}>
+                        COMMENT "Copying libwinpthread-1.dll next to ${target_name}")
+                endif()
+            endif()
+        endif()
+    endif()
+
+    find_path(P2_FFMPEG_INCLUDE_DIR NAMES libavcodec/avcodec.h HINTS "${_p2_mingw_bin}/../include" "C:/msys64/ucrt64/include")
+    find_library(P2_AVCODEC_LIB NAMES avcodec HINTS "${_p2_mingw_bin}/../lib" "C:/msys64/ucrt64/lib")
+    find_library(P2_AVUTIL_LIB NAMES avutil HINTS "${_p2_mingw_bin}/../lib" "C:/msys64/ucrt64/lib")
+    if(P2_FFMPEG_INCLUDE_DIR AND P2_AVCODEC_LIB AND P2_AVUTIL_LIB AND NOT ANDROID)
+        target_include_directories(${target_name} PRIVATE "${P2_FFMPEG_INCLUDE_DIR}")
+        target_link_libraries(${target_name} PRIVATE "${P2_AVCODEC_LIB}" "${P2_AVUTIL_LIB}")
+        target_compile_definitions(${target_name} PRIVATE P2_HAS_FFMPEG=1)
+        message(STATUS "${target_name}: FFmpeg ATRAC3/ATRAC3+ decoding enabled (${P2_AVCODEC_LIB})")
+    endif()
+
+    find_package(SDL3 QUIET)
+    if(SDL3_FOUND AND NOT ANDROID)
+        target_link_libraries(${target_name} PRIVATE SDL3::SDL3)
+        target_compile_definitions(${target_name} PRIVATE P2_HAS_SDL3=1)
+        if(WIN32 AND TARGET SDL3::SDL3-shared)
+            add_custom_command(TARGET ${target_name} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    $<TARGET_FILE:SDL3::SDL3-shared>
+                    $<TARGET_FILE_DIR:${target_name}>
+                COMMENT "Copying SDL3.dll next to ${target_name}")
+        endif()
+    endif()
+
+    if(WIN32 AND MINGW)
+        get_filename_component(_p2_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                "-DTARGET_EXE=$<TARGET_FILE:${target_name}>"
+                "-DTARGET_DIR=$<TARGET_FILE_DIR:${target_name}>"
+                "-DSEARCH_DIRS=${_p2_mingw_bin}"
+                -P "${PROJECT_SOURCE_DIR}/profiles/p2_common/cmake/copy_win_deps.cmake"
+            COMMENT "Copying Windows runtime DLL dependencies next to ${target_name}")
+    endif()
+endfunction()

@@ -49,10 +49,10 @@ option(PSPRECOMP_BUILD_PROFILE_TESTS "Build tests supplied by the selected profi
 set(PSPRECOMP_PROFILE "" CACHE STRING "Profile to build from profiles/<name>; empty builds only the framework")
 
 set(PSPRECOMP_GENERATED_OPT_LEVEL "2" CACHE STRING
-    "Optimization level for generated AOT units (0, 1, 2 or 3)")
-set_property(CACHE PSPRECOMP_GENERATED_OPT_LEVEL PROPERTY STRINGS 0 1 2 3)
-if(NOT PSPRECOMP_GENERATED_OPT_LEVEL MATCHES "^[0-3]$")
-    message(FATAL_ERROR "PSPRECOMP_GENERATED_OPT_LEVEL must be 0, 1, 2 or 3")
+    "Optimization level for generated AOT units (0, 1, 2, 3, or g)")
+set_property(CACHE PSPRECOMP_GENERATED_OPT_LEVEL PROPERTY STRINGS 0 1 2 3 g)
+if(NOT PSPRECOMP_GENERATED_OPT_LEVEL MATCHES "^([0-3]|g)$")
+    message(FATAL_ERROR "PSPRECOMP_GENERATED_OPT_LEVEL must be 0, 1, 2, 3, or g")
 endif()
 
 option(PSPRECOMP_LTO "Enable link-time/whole-program optimization" OFF)
