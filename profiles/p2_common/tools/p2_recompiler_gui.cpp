@@ -285,12 +285,17 @@ IsoMetadata inspect_dump_file(const fs::path &dump_path) {
 }
 
 fs::path find_source_root(const fs::path &exe_dir) {
+    const fs::path user_profile = fs::path(get_env_w(L"USERPROFILE"));
     const fs::path direct[] = {
         exe_dir / "source",
         exe_dir,
+        exe_dir / "Persona2-PSP-Recomp",
+        exe_dir / "Persona2-PSP-Recomp-GitHub",
+        user_profile / "Desktop" / "Persona2-PSP-Recomp",
+        user_profile / "Desktop" / "Persona2-PSP-Recomp-GitHub",
     };
     for (const auto &d : direct) {
-        if (is_file_ok(d / "CMakeLists.txt") && is_dir_ok(d / "profiles" / "p2_common")) {
+        if (!d.empty() && is_file_ok(d / "CMakeLists.txt") && is_dir_ok(d / "profiles" / "p2_common")) {
             return d;
         }
     }
@@ -303,6 +308,12 @@ fs::path find_source_root(const fs::path &exe_dir) {
         probe = probe.parent_path();
     }
     return {};
+}
+
+std::wstring to_cmake_slashes(const std::wstring &s) {
+    std::wstring out = s;
+    std::replace(out.begin(), out.end(), L'\\', L'/');
+    return out;
 }
 
 ToolchainInfo discover_toolchain(const fs::path &explicit_sdl = {}, const fs::path &explicit_decrypt = {}) {
@@ -433,6 +444,7 @@ struct AppState {
 
     std::atomic<bool> building{false};
     std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> last_build_ok{false};
     HANDLE active_job{nullptr};
     std::thread worker;
     ToolchainInfo tc;
@@ -443,6 +455,11 @@ struct AppState {
 AppState g_app;
 
 void post_log(const std::string &line) {
+    if (g_app.hwnd == nullptr) {
+        std::cout << line << "\n";
+        std::cout.flush();
+        return;
+    }
     auto *copy = new std::string(line);
     if (!PostMessageW(g_app.hwnd, kMsgAppendLog, 0, reinterpret_cast<LPARAM>(copy))) {
         delete copy;
@@ -450,6 +467,11 @@ void post_log(const std::string &line) {
 }
 
 void post_progress(int pct, const std::string &stage) {
+    if (g_app.hwnd == nullptr) {
+        std::cout << "[" << pct << "%] " << stage << "\n";
+        std::cout.flush();
+        return;
+    }
     auto *copy = new std::string(stage);
     if (!PostMessageW(g_app.hwnd, kMsgProgress, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(copy))) {
         delete copy;
@@ -792,16 +814,16 @@ void run_build_worker(std::string profile, fs::path dump_path, fs::path dec_path
 
         post_progress(15, "[2/5] Configuring CMake & building recompilation tools...");
         const std::wstring cfg_cmd =
-            L"\"" + tc.cmake_exe.wstring() + L"\" -S \"" + tc.source_root.wstring() + L"\" -B \"" +
-            build_dir.wstring() + L"\" -G Ninja -DCMAKE_BUILD_TYPE=Release" +
+            L"\"" + tc.cmake_exe.wstring() + L"\" -S \"" + to_cmake_slashes(tc.source_root.wstring()) + L"\" -B \"" +
+            to_cmake_slashes(build_dir.wstring()) + L"\" -G Ninja -DCMAKE_BUILD_TYPE=Release" +
             L" -DPSPRECOMP_PROFILE=" + utf8_to_wide(profile) +
             L" -DPSPRECOMP_GENERATED_OPT_LEVEL=" + utf8_to_wide(opt_level) +
             L" -DPSPRECOMP_GENERATED_JOBS=" + std::to_wstring(jobs) +
             L" -DPSPRECOMP_AOT_PRODUCTION_FASTPATHS=ON" +
             L" -DPSPRECOMP_BUILD_RECOMPILER_GUI=OFF" +
-            L" -DCMAKE_C_COMPILER=\"" + (tc.gxx_exe.parent_path() / "gcc.exe").wstring() + L"\"" +
-            L" -DCMAKE_CXX_COMPILER=\"" + tc.gxx_exe.wstring() + L"\"" +
-            (prefix_paths.empty() ? L"" : (L" -DCMAKE_PREFIX_PATH=\"" + prefix_paths + L"\""));
+            L" -DCMAKE_C_COMPILER=\"" + to_cmake_slashes((tc.gxx_exe.parent_path() / "gcc.exe").wstring()) + L"\"" +
+            L" -DCMAKE_CXX_COMPILER=\"" + to_cmake_slashes(tc.gxx_exe.wstring()) + L"\"" +
+            (prefix_paths.empty() ? L"" : (L" -DCMAKE_PREFIX_PATH=\"" + to_cmake_slashes(prefix_paths) + L"\""));
 
         post_log("Configuring CMake...");
         if (run_process_capture(cfg_cmd, tc.source_root, child_path, 15, 5, "[2/5] Configuring CMake") != 0) {
@@ -885,7 +907,10 @@ void run_build_worker(std::string profile, fs::path dump_path, fs::path dec_path
     } catch (const std::exception &ex) {
         post_log(std::string("Build stopped: ") + ex.what());
     }
-    PostMessageW(g_app.hwnd, kMsgBuildFinished, success ? 1 : 0, 0);
+    g_app.last_build_ok = success;
+    if (g_app.hwnd != nullptr) {
+        PostMessageW(g_app.hwnd, kMsgBuildFinished, success ? 1 : 0, 0);
+    }
 }
 
 std::wstring open_file_dialog(HWND owner, const wchar_t *filter, const wchar_t *title) {
@@ -1347,6 +1372,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
         }
         if (arg1 == L"--smoke-ui") {
             smoke_ui = true;
+        }
+        if (arg1 == L"--cli-build" && argc > 3) {
+            attach_parent_console_if_cli();
+            const std::string prof = wide_to_utf8(argv[2]);
+            const fs::path dump_p(argv[3]);
+            int opt_idx = 0;
+            if (argc > 4 && std::wstring(argv[4]) == L"opt0") opt_idx = 1;
+            LocalFree(argv);
+            g_app.last_build_ok = false;
+            run_build_worker(prof, dump_p, {}, {}, opt_idx, 6, true, false, true);
+            return g_app.last_build_ok.load() ? 0 : 1;
         }
     }
     if (argv != nullptr) LocalFree(argv);
