@@ -75,8 +75,7 @@ void DiscordPresence::start(std::string app_id, std::string game_title, std::str
     game_title_ = std::move(game_title);
     large_image_key_ = large_image_key.empty() ? "cover" : std::move(large_image_key);
     if (details_.empty()) details_ = game_title_;
-    if (state_.empty()) state_ = "In Game";
-    if (small_text_.empty()) small_text_ = "Persona 2 PSP PC Port";
+    if (small_text_.empty()) small_text_ = "Persona 2 PC Port";
     start_timestamp_ = static_cast<std::int64_t>(std::time(nullptr));
     stop_ = false;
     dirty_ = true;
@@ -276,11 +275,12 @@ void DiscordPresence::worker_loop() {
             dirty_ = false;
 #if defined(_WIN32)
             const DWORD pid = GetCurrentProcessId();
-            const std::string payload =
+            std::string payload =
                 "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(pid) +
-                ",\"activity\":{" +
-                "\"details\":\"" + json_escape(details_) + "\"," +
-                "\"state\":\"" + json_escape(state_) + "\"," +
+                ",\"activity\":{";
+            if (!details_.empty()) payload += "\"details\":\"" + json_escape(details_) + "\",";
+            if (!state_.empty()) payload += "\"state\":\"" + json_escape(state_) + "\",";
+            payload +=
                 "\"timestamps\":{\"start\":" + std::to_string(start_timestamp_) + "}," +
                 "\"assets\":{" +
                 "\"large_image\":\"" + json_escape(large_image_key_) + "\"," +

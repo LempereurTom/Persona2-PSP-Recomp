@@ -1159,16 +1159,7 @@ void SdlHost::update_title() {
         input_.mouse_analog_enabled() ? " [MouseStick]" : "");
     SDL_SetWindowTitle(window_, buf);
 
-    const char *fg_tag = settings_.frame_gen == 1 ? "Motion FG" : (settings_.frame_gen == 2 ? "Blend FG" : "Native");
-    char rpc_state[128];
-    if (settings_open_) {
-        std::snprintf(rpc_state, sizeof(rpc_state), "In Settings Menu (%s)", framerate_title_tag(settings_.framerate_mode));
-    } else {
-        std::snprintf(rpc_state, sizeof(rpc_state), "%s | %s%s | %s",
-            framerate_title_tag(settings_.framerate_mode), fg_tag, fsr_tag, sim_tag);
-    }
-    discord_presence().update_activity(base_title_, rpc_state,
-        std::to_string(win_w) + "x" + std::to_string(win_h) + " PC Port");
+    discord_presence().update_activity(base_title_, "", "PC Port");
 #endif
 }
 
