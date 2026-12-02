@@ -1,10 +1,31 @@
 set(P2_COMMON_HOST_DIR "${PROJECT_SOURCE_DIR}/profiles/p2_common/host")
+set(P2_PSP_SAVE_DIR "${PROJECT_SOURCE_DIR}/profiles/mhp3rd/host")
+set(P2_PSP_SAVE_DEPS "${PROJECT_SOURCE_DIR}/profiles/mhp3rd/third_party")
+set(P2_PSP_SAVE_SOURCES
+    "${P2_PSP_SAVE_DIR}/save_data/aes128.cpp"
+    "${P2_PSP_SAVE_DIR}/save_data/param_sfo.cpp"
+    "${P2_PSP_SAVE_DIR}/save_data/savedata_crypto.cpp"
+    "${P2_PSP_SAVE_DIR}/save_data/savedata_store.cpp"
+    "${P2_PSP_SAVE_DIR}/platform/utf8_path.cpp"
+    "${P2_PSP_SAVE_DEPS}/tiny_aes/aes.c")
+set_source_files_properties("${P2_PSP_SAVE_DEPS}/tiny_aes/aes.c" PROPERTIES LANGUAGE CXX)
 option(P2_COPY_WINDOWS_RUNTIME_DEPS "Stage MinGW runtime DLLs beside the Windows game executable" ON)
 
 if(PSPRECOMP_BUILD_TESTS AND PSPRECOMP_BUILD_PROFILE_TESTS)
     add_executable(p2_display_schedule_tests "${P2_COMMON_HOST_DIR}/../tests/display_schedule_tests.cpp")
     target_include_directories(p2_display_schedule_tests PRIVATE "${P2_COMMON_HOST_DIR}")
     add_test(NAME p2_display_schedule_tests COMMAND p2_display_schedule_tests)
+    add_executable(p2_psp_save_tests
+        "${P2_COMMON_HOST_DIR}/../tests/psp_save_tests.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle_utility.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_hle.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_kernel.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_iso.cpp"
+        ${P2_PSP_SAVE_SOURCES})
+    target_include_directories(p2_psp_save_tests PRIVATE
+        "${P2_COMMON_HOST_DIR}" "${P2_PSP_SAVE_DIR}" "${P2_PSP_SAVE_DEPS}")
+    target_link_libraries(p2_psp_save_tests PRIVATE psprecomp_core)
+    add_test(NAME p2_psp_save_tests COMMAND p2_psp_save_tests)
 endif()
 
 function(p2_configure_host_target target_name)
@@ -33,7 +54,8 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
         "${P2_COMMON_HOST_DIR}/p2_sdl_host.cpp")
-    target_include_directories(${target_name} PRIVATE "${P2_COMMON_HOST_DIR}")
+    target_sources(${target_name} PRIVATE ${P2_PSP_SAVE_SOURCES})
+    target_include_directories(${target_name} PRIVATE "${P2_COMMON_HOST_DIR}" "${P2_PSP_SAVE_DIR}" "${P2_PSP_SAVE_DEPS}")
     target_compile_definitions(${target_name} PRIVATE
         P2_DEFAULT_NIDS_CSV="${PROJECT_SOURCE_DIR}/configs/nids.csv")
 

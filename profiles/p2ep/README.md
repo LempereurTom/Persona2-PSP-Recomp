@@ -2,6 +2,8 @@
 
 Greenfield static-recompilation profile for *Persona 2: Eternal Punishment* (PSP) built on `TeamGDB/Yakumo`.
 
+See the [shared setup guide](../p2_common/README.md#import-psp-saves) for importing PSP saves.
+
 ## Quick Start (Once Your Legal Patched `NPJH-50581` ISO Is Ready)
 1. Apply `sayucchin/P2-EP-PSP` (`p2ep_en_v1.0.zip`) to your legal Japanese ISO first if playing in English (which also strips encrypted Install Data).
 2. Prepare & decrypt `EBOOT.BIN` -> `profiles/p2ep/game/EBOOT.ELF` (skips any Install Data automatically):
