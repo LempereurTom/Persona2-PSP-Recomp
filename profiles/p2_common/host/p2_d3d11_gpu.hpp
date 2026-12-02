@@ -48,7 +48,7 @@ public:
     void stroke_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
     void draw_text(float x, float y, const char *text, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
     void flush_overlay();
-    void present();
+    void present(bool allow_vsync = true);
     void end_overlay_and_present();
 
     bool capture_backbuffer_rgba(std::vector<std::uint32_t> &out_rgba, int &out_w, int &out_h);

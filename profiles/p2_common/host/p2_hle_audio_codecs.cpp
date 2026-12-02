@@ -80,6 +80,8 @@ struct MpegAccessUnit {
     std::int64_t pts{-1};
     std::int64_t dts{-1};
     std::uint32_t size{};
+    std::uint16_t audio_params{};
+    std::vector<std::uint8_t> payload;
 };
 
 // Lightweight MPEG-2 PS / PSP PSMF demultiplexer: advances SceMpegRingbuffer read
@@ -176,6 +178,9 @@ private:
 
             MpegAccessUnit unit{};
             unit.size = static_cast<std::uint32_t>(end - start);
+            unit.payload.assign(
+                video_.begin() + static_cast<std::ptrdiff_t>(start),
+                video_.begin() + static_cast<std::ptrdiff_t>(end));
             std::optional<Stamp> stamp;
             while (!video_stamps_.empty() && video_stamps_.front().offset <= start) {
                 stamp = video_stamps_.front();
@@ -216,6 +221,8 @@ private:
 
             MpegAccessUnit unit{};
             unit.size = static_cast<std::uint32_t>(size - 8u);
+            unit.audio_params = params;
+            unit.payload.assign(hdr + 8u, hdr + size);
             std::optional<Stamp> stamp;
             while (!audio_stamps_.empty() && audio_stamps_.front().offset <= consumed) {
                 stamp = audio_stamps_.front();
@@ -249,6 +256,16 @@ private:
     bool ended_{};
 };
 
+struct MpegYuvFrame {
+    int width{};
+    int height{};
+    int y_stride{};
+    int uv_stride{};
+    std::vector<std::uint8_t> y;
+    std::vector<std::uint8_t> u;
+    std::vector<std::uint8_t> v;
+};
+
 struct MpegState {
     std::uint32_t mpeg{};
     std::uint32_t work{};
@@ -261,6 +278,25 @@ struct MpegState {
     std::optional<MpegAccessUnit> video_unit;
     std::optional<MpegAccessUnit> audio_unit;
     std::uint64_t pictures{};
+    std::map<std::uint32_t, MpegYuvFrame> ycbcr_buffers;
+    MpegYuvFrame last_decoded_frame;
+#if defined(P2_HAS_FFMPEG)
+    AVCodecContext *avc_ctx{};
+    AVPacket *avc_pkt{};
+    AVFrame *avc_frame{};
+    AVCodecContext *atrac_ctx{};
+    AVPacket *atrac_pkt{};
+    AVFrame *atrac_frame{};
+    std::uint16_t atrac_params{};
+    ~MpegState() {
+        if (avc_frame != nullptr) av_frame_free(&avc_frame);
+        if (avc_pkt != nullptr) av_packet_free(&avc_pkt);
+        if (avc_ctx != nullptr) avcodec_free_context(&avc_ctx);
+        if (atrac_frame != nullptr) av_frame_free(&atrac_frame);
+        if (atrac_pkt != nullptr) av_packet_free(&atrac_pkt);
+        if (atrac_ctx != nullptr) avcodec_free_context(&atrac_ctx);
+    }
+#endif
 };
 
 constexpr std::uint32_t kMaxAtracIds = 6u;
@@ -326,7 +362,11 @@ std::uint32_t read_be32(const psprecomp::GuestMemory &memory, std::uint32_t addr
 bool skip_movies() {
     static const bool enabled = [] {
         const char *env = std::getenv("P2_SKIP_MOVIES");
+#if defined(P2_HAS_FFMPEG)
+        return env != nullptr && env[0] == '1';
+#else
         return env == nullptr || env[0] != '0';
+#endif
     }();
     return enabled;
 }
@@ -663,37 +703,30 @@ void init_atrac_decoder(AtracSlot &slot) {
     slot.frame = av_frame_alloc();
 }
 
-bool decode_atrac_packet(AtracSlot &slot, std::span<const std::uint8_t> packet, std::int16_t *out_stereo,
-    std::uint32_t expected_samples) {
-    if (slot.codec_ctx == nullptr || slot.pkt == nullptr || slot.frame == nullptr || out_stereo == nullptr) return false;
-    av_packet_unref(slot.pkt);
-    if (av_new_packet(slot.pkt, static_cast<int>(packet.size())) < 0) return false;
-    std::memcpy(slot.pkt->data, packet.data(), packet.size());
-    if (avcodec_send_packet(slot.codec_ctx, slot.pkt) < 0) return false;
-    if (avcodec_receive_frame(slot.codec_ctx, slot.frame) < 0) return false;
-
-    const int n = std::min<int>(slot.frame->nb_samples, static_cast<int>(expected_samples));
-    const int ch = std::max(1, slot.frame->ch_layout.nb_channels);
+bool copy_avframe_to_stereo_i16(const AVFrame *frame, std::int16_t *out_stereo, std::uint32_t expected_samples) {
+    if (frame == nullptr || out_stereo == nullptr) return false;
+    const int n = std::min<int>(frame->nb_samples, static_cast<int>(expected_samples));
+    const int ch = std::max(1, frame->ch_layout.nb_channels);
     const auto to_i16 = [](float s) noexcept -> std::int16_t {
         const float clamped = std::clamp(s, -1.0f, 1.0f);
         return static_cast<std::int16_t>(std::clamp(static_cast<int>(clamped * 32767.0f), -32768, 32767));
     };
-    if (slot.frame->format == AV_SAMPLE_FMT_FLTP) {
-        const auto *l = reinterpret_cast<const float *>(slot.frame->data[0]);
-        const auto *r = ch > 1 ? reinterpret_cast<const float *>(slot.frame->data[1]) : l;
+    if (frame->format == AV_SAMPLE_FMT_FLTP) {
+        const auto *l = reinterpret_cast<const float *>(frame->data[0]);
+        const auto *r = ch > 1 ? reinterpret_cast<const float *>(frame->data[1]) : l;
         for (int i = 0; i < n; ++i) {
             out_stereo[i * 2 + 0] = to_i16(l[i]);
             out_stereo[i * 2 + 1] = to_i16(r[i]);
         }
-    } else if (slot.frame->format == AV_SAMPLE_FMT_S16P) {
-        const auto *l = reinterpret_cast<const std::int16_t *>(slot.frame->data[0]);
-        const auto *r = ch > 1 ? reinterpret_cast<const std::int16_t *>(slot.frame->data[1]) : l;
+    } else if (frame->format == AV_SAMPLE_FMT_S16P) {
+        const auto *l = reinterpret_cast<const std::int16_t *>(frame->data[0]);
+        const auto *r = ch > 1 ? reinterpret_cast<const std::int16_t *>(frame->data[1]) : l;
         for (int i = 0; i < n; ++i) {
             out_stereo[i * 2 + 0] = l[i];
             out_stereo[i * 2 + 1] = r[i];
         }
-    } else if (slot.frame->format == AV_SAMPLE_FMT_S16) {
-        const auto *src = reinterpret_cast<const std::int16_t *>(slot.frame->data[0]);
+    } else if (frame->format == AV_SAMPLE_FMT_S16) {
+        const auto *src = reinterpret_cast<const std::int16_t *>(frame->data[0]);
         for (int i = 0; i < n; ++i) {
             out_stereo[i * 2 + 0] = src[i * ch + 0];
             out_stereo[i * 2 + 1] = ch > 1 ? src[i * ch + 1] : src[i * ch + 0];
@@ -707,6 +740,111 @@ bool decode_atrac_packet(AtracSlot &slot, std::span<const std::uint8_t> packet, 
             (expected_samples - static_cast<std::uint32_t>(n)) * 2u, static_cast<std::int16_t>(0));
     }
     return true;
+}
+
+bool decode_atrac_packet(AtracSlot &slot, std::span<const std::uint8_t> packet, std::int16_t *out_stereo,
+    std::uint32_t expected_samples) {
+    if (slot.codec_ctx == nullptr || slot.pkt == nullptr || slot.frame == nullptr || out_stereo == nullptr) return false;
+    av_packet_unref(slot.pkt);
+    if (av_new_packet(slot.pkt, static_cast<int>(packet.size())) < 0) return false;
+    std::memcpy(slot.pkt->data, packet.data(), packet.size());
+    if (avcodec_send_packet(slot.codec_ctx, slot.pkt) < 0) return false;
+    if (avcodec_receive_frame(slot.codec_ctx, slot.frame) < 0) return false;
+    return copy_avframe_to_stereo_i16(slot.frame, out_stereo, expected_samples);
+}
+
+bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> annexb, MpegYuvFrame &out) {
+    if (annexb.empty()) return false;
+    if (state.avc_ctx == nullptr) {
+        const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+        if (codec == nullptr) return false;
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        if (ctx == nullptr) return false;
+        if (avcodec_open2(ctx, codec, nullptr) < 0) {
+            avcodec_free_context(&ctx);
+            return false;
+        }
+        state.avc_ctx = ctx;
+        state.avc_pkt = av_packet_alloc();
+        state.avc_frame = av_frame_alloc();
+    }
+    if (state.avc_pkt == nullptr || state.avc_frame == nullptr) return false;
+
+    av_packet_unref(state.avc_pkt);
+    if (av_new_packet(state.avc_pkt, static_cast<int>(annexb.size())) < 0) return false;
+    std::memcpy(state.avc_pkt->data, annexb.data(), annexb.size());
+    if (avcodec_send_packet(state.avc_ctx, state.avc_pkt) < 0) return false;
+
+    bool got = false;
+    while (avcodec_receive_frame(state.avc_ctx, state.avc_frame) >= 0) {
+        const int w = state.avc_frame->width;
+        const int h = state.avc_frame->height;
+        if (w <= 0 || h <= 0 || state.avc_frame->data[0] == nullptr ||
+            state.avc_frame->data[1] == nullptr || state.avc_frame->data[2] == nullptr) {
+            continue;
+        }
+        out.width = w;
+        out.height = h;
+        out.y_stride = w;
+        out.uv_stride = (w + 1) / 2;
+        out.y.resize(static_cast<std::size_t>(out.y_stride) * static_cast<std::size_t>(h));
+        const int uv_h = (h + 1) / 2;
+        out.u.resize(static_cast<std::size_t>(out.uv_stride) * static_cast<std::size_t>(uv_h));
+        out.v.resize(static_cast<std::size_t>(out.uv_stride) * static_cast<std::size_t>(uv_h));
+        for (int row = 0; row < h; ++row) {
+            std::memcpy(out.y.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(out.y_stride),
+                state.avc_frame->data[0] + row * state.avc_frame->linesize[0], static_cast<std::size_t>(w));
+        }
+        for (int row = 0; row < uv_h; ++row) {
+            std::memcpy(out.u.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(out.uv_stride),
+                state.avc_frame->data[1] + row * state.avc_frame->linesize[1], static_cast<std::size_t>(out.uv_stride));
+            std::memcpy(out.v.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(out.uv_stride),
+                state.avc_frame->data[2] + row * state.avc_frame->linesize[2], static_cast<std::size_t>(out.uv_stride));
+        }
+        state.last_decoded_frame = out;
+        got = true;
+    }
+    return got;
+}
+
+bool decode_mpeg_atrac_frame(MpegState &state, const MpegAccessUnit &au, std::int16_t *out_stereo) {
+    if (au.payload.empty() || out_stereo == nullptr) return false;
+    if (state.atrac_ctx == nullptr || state.atrac_params != au.audio_params) {
+        if (state.atrac_ctx != nullptr) avcodec_free_context(&state.atrac_ctx);
+        const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
+        if (codec == nullptr) return false;
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        if (ctx == nullptr) return false;
+        ctx->sample_rate = 44100;
+        ctx->block_align = static_cast<int>(au.payload.size());
+        av_channel_layout_default(&ctx->ch_layout, 2);
+        // 14-byte RIFF ATRAC3+ WAVEFORMATEXTENSIBLE subformat config expected by FFmpeg's atrac3plus decoder.
+        std::array<std::uint8_t, 12> cfg{};
+        cfg[0] = 0x01u;
+        cfg[1] = 0x00u;
+        cfg[2] = static_cast<std::uint8_t>((au.audio_params >> 8u) & 0xFFu);
+        cfg[3] = static_cast<std::uint8_t>(au.audio_params & 0xFFu);
+        cfg[8] = 0x01u;
+        ctx->extradata_size = static_cast<int>(cfg.size());
+        ctx->extradata = static_cast<std::uint8_t *>(av_mallocz(cfg.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (ctx->extradata != nullptr) std::memcpy(ctx->extradata, cfg.data(), cfg.size());
+        if (avcodec_open2(ctx, codec, nullptr) < 0) {
+            avcodec_free_context(&ctx);
+            return false;
+        }
+        state.atrac_ctx = ctx;
+        state.atrac_params = au.audio_params;
+        if (state.atrac_pkt == nullptr) state.atrac_pkt = av_packet_alloc();
+        if (state.atrac_frame == nullptr) state.atrac_frame = av_frame_alloc();
+    }
+    if (state.atrac_pkt == nullptr || state.atrac_frame == nullptr) return false;
+
+    av_packet_unref(state.atrac_pkt);
+    if (av_new_packet(state.atrac_pkt, static_cast<int>(au.payload.size())) < 0) return false;
+    std::memcpy(state.atrac_pkt->data, au.payload.data(), au.payload.size());
+    if (avcodec_send_packet(state.atrac_ctx, state.atrac_pkt) < 0) return false;
+    if (avcodec_receive_frame(state.atrac_ctx, state.atrac_frame) < 0) return false;
+    return copy_avframe_to_stereo_i16(state.atrac_frame, out_stereo, kMpegAtracSamples);
 }
 #endif
 
@@ -1041,6 +1179,10 @@ void register_mpeg(HleRegistrar &hle) {
         const std::uint32_t work = arg(ctx, 1);
         const std::uint32_t size = arg(ctx, 2);
         const std::uint32_t ring = arg(ctx, 3);
+        if (std::getenv("P2_TRACE_AUDIO_SYNC") != nullptr) {
+            std::cout << "[mpeg-trace] sceMpegCreate vblank=" << kernel().vblank_count()
+                      << " virt_ms=" << (kernel().now_us() / 1000u) << "\n";
+        }
         if (size < kMpegMemorySize) {
             kernel().finish(ctx, mpeg_error::kNoMemory);
             return;
@@ -1094,6 +1236,11 @@ void register_mpeg(HleRegistrar &hle) {
         if (skip_movies()) {
             log_once("mpeg-skip",
                 "[mpeg] No H.264 decoder built; skipping PSMF movie streams (set P2_SKIP_MOVIES=0 to run ringbuffer demux)");
+            if (std::getenv("P2_TRACE_AUDIO_SYNC") != nullptr) {
+                std::cout << "[mpeg-trace] QueryStreamSize skip orig=" << size
+                          << " vblank=" << kernel().vblank_count()
+                          << " virt_ms=" << (kernel().now_us() / 1000u) << "\n";
+            }
             if (out_size != 0u) memory.store32(out_size, 0u);
         } else {
             if (out_size != 0u) memory.store32(out_size, size);
@@ -1121,7 +1268,14 @@ void register_mpeg(HleRegistrar &hle) {
         if (out_size != 0u) rt.memory().store32(out_size, (width / 2u) * (height / 2u) * 6u + 128u);
         kernel().finish(ctx, 0u);
     });
-    hle.bind("sceMpeg", 0x67179B1Bu, "sceMpegAvcInitYCbCr", ok);
+    hle.bind("sceMpeg", 0x67179B1Bu, "sceMpegAvcInitYCbCr", [](Runtime &, AllegrexContext &ctx) {
+        if (MpegState *state = find_mpeg(arg(ctx, 0))) {
+            MpegYuvFrame &slot = state->ycbcr_buffers[arg(ctx, 4)];
+            slot.width = static_cast<int>(arg(ctx, 2));
+            slot.height = static_cast<int>(arg(ctx, 3));
+        }
+        kernel().finish(ctx, 0u);
+    });
     hle.bind("sceMpeg", 0xF8DCB679u, "sceMpegQueryAtracEsSize", [](Runtime &rt, AllegrexContext &ctx) {
         if (arg(ctx, 1) != 0u) rt.memory().store32(arg(ctx, 1), kMpegAtracEsSize);
         if (arg(ctx, 2) != 0u) rt.memory().store32(arg(ctx, 2), kMpegAtracOutputSize);
@@ -1146,10 +1300,22 @@ void register_mpeg(HleRegistrar &hle) {
             state->demuxer.reset();
             state->video_unit.reset();
             state->audio_unit.reset();
+            state->last_decoded_frame = MpegYuvFrame{};
+#if defined(P2_HAS_FFMPEG)
+            if (state->avc_ctx != nullptr) avcodec_flush_buffers(state->avc_ctx);
+            if (state->atrac_ctx != nullptr) avcodec_flush_buffers(state->atrac_ctx);
+#endif
         }
         kernel().finish(ctx, 0u);
     });
-    hle.bind("sceMpeg", 0x4571CC64u, "sceMpegAvcDecodeFlush", ok);
+    hle.bind("sceMpeg", 0x4571CC64u, "sceMpegAvcDecodeFlush", [](Runtime &, AllegrexContext &ctx) {
+#if defined(P2_HAS_FFMPEG)
+        if (MpegState *state = find_mpeg(arg(ctx, 0)); state != nullptr && state->avc_ctx != nullptr) {
+            avcodec_flush_buffers(state->avc_ctx);
+        }
+#endif
+        kernel().finish(ctx, 0u);
+    });
     hle.bind("sceMpeg", 0xF2930C9Cu, "sceMpegAvcDecodeStopYCbCr", [](Runtime &rt, AllegrexContext &ctx) {
         if (arg(ctx, 2) != 0u) rt.memory().store32(arg(ctx, 2), 0u);
         kernel().finish(ctx, 0u);
@@ -1161,23 +1327,102 @@ void register_mpeg(HleRegistrar &hle) {
             return;
         }
         const bool had_unit = state->video_unit.has_value();
+        std::uint32_t target_buf = arg(ctx, 2);
+        if (target_buf != 0u && state->ycbcr_buffers.find(target_buf) == state->ycbcr_buffers.end() &&
+            rt.memory().contains(target_buf, 4u)) {
+            const std::uint32_t deref = rt.memory().load32(target_buf);
+            if (state->ycbcr_buffers.find(deref) != state->ycbcr_buffers.end()) target_buf = deref;
+        }
         if (had_unit) {
+#if defined(P2_HAS_FFMPEG)
+            MpegYuvFrame decoded{};
+            if (decode_mpeg_video_frame(*state, state->video_unit->payload, decoded)) {
+                state->ycbcr_buffers[target_buf] = std::move(decoded);
+            } else if (!state->last_decoded_frame.y.empty()) {
+                state->ycbcr_buffers[target_buf] = state->last_decoded_frame;
+            }
+#endif
             ++state->pictures;
             state->video_unit.reset();
         }
         if (arg(ctx, 3) != 0u) rt.memory().store32(arg(ctx, 3), had_unit ? 1u : 0u);
         kernel().finish(ctx, 0u);
     });
-    hle.bind("sceMpeg", 0x31BD0272u, "sceMpegAvcCsc", ok);
+    hle.bind("sceMpeg", 0x31BD0272u, "sceMpegAvcCsc", [](Runtime &rt, AllegrexContext &ctx) {
+        MpegState *state = find_mpeg(arg(ctx, 0));
+        if (state == nullptr) {
+            kernel().finish(ctx, mpeg_error::kInvalidValue);
+            return;
+        }
+        std::uint32_t src_addr = arg(ctx, 1);
+        auto it = state->ycbcr_buffers.find(src_addr);
+        if (it == state->ycbcr_buffers.end() && src_addr != 0u && rt.memory().contains(src_addr, 4u)) {
+            it = state->ycbcr_buffers.find(rt.memory().load32(src_addr));
+        }
+        const MpegYuvFrame *yuv = (it != state->ycbcr_buffers.end() && !it->second.y.empty())
+            ? &it->second
+            : (!state->last_decoded_frame.y.empty() ? &state->last_decoded_frame : nullptr);
+
+        const std::uint32_t range_ptr = arg(ctx, 2);
+        const std::uint32_t dst_stride = arg(ctx, 3);
+        const std::uint32_t dst_addr = arg(ctx, 4);
+        if (yuv != nullptr && range_ptr != 0u && dst_stride > 0u && dst_addr != 0u) {
+            const int rx = static_cast<int>(rt.memory().load32(range_ptr + 0u));
+            const int ry = static_cast<int>(rt.memory().load32(range_ptr + 4u));
+            const int rw = std::min(static_cast<int>(rt.memory().load32(range_ptr + 8u)), std::max(0, yuv->width - rx));
+            const int rh = std::min(static_cast<int>(rt.memory().load32(range_ptr + 12u)), std::max(0, yuv->height - ry));
+            const std::size_t dst_bytes = static_cast<std::size_t>(dst_stride) * static_cast<std::size_t>(ry + rh) * 4u;
+            if (rw > 0 && rh > 0) {
+                if (std::uint8_t *dst_ptr = rt.memory().raw_pointer(dst_addr, dst_bytes)) {
+                    for (int row = 0; row < rh; ++row) {
+                        const int sy = ry + row;
+                        const int cy = sy >> 1;
+                        const std::uint8_t *y_row = yuv->y.data() + static_cast<std::size_t>(sy) * yuv->y_stride;
+                        const std::uint8_t *u_row = yuv->u.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
+                        const std::uint8_t *v_row = yuv->v.data() + static_cast<std::size_t>(cy) * yuv->uv_stride;
+                        std::uint32_t *out_row = reinterpret_cast<std::uint32_t *>(
+                            dst_ptr + static_cast<std::size_t>(row) * dst_stride * 4u);
+                        for (int col = 0; col < rw; ++col) {
+                            const int sx = rx + col;
+                            const int cx = sx >> 1;
+                            const int c = static_cast<int>(y_row[sx]) - 16;
+                            const int d = static_cast<int>(u_row[cx]) - 128;
+                            const int e = static_cast<int>(v_row[cx]) - 128;
+                            const std::uint32_t r = static_cast<std::uint32_t>(std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255));
+                            const std::uint32_t g = static_cast<std::uint32_t>(std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255));
+                            const std::uint32_t b = static_cast<std::uint32_t>(std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255));
+                            out_row[col] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+                        }
+                    }
+                }
+            }
+        }
+        kernel().finish(ctx, 0u);
+    });
     hle.bind("sceMpeg", 0x800C44DFu, "sceMpegAtracDecode", [](Runtime &rt, AllegrexContext &ctx) {
         MpegState *state = find_mpeg(arg(ctx, 0));
         if (state == nullptr) {
             kernel().finish(ctx, mpeg_error::kInvalidValue);
             return;
         }
-        state->audio_unit.reset();
         const std::uint32_t out_buf = arg(ctx, 2);
-        if (out_buf != 0u) rt.memory().zero(out_buf, kMpegAtracSamples * 4u);
+        bool decoded = false;
+#if defined(P2_HAS_FFMPEG)
+        static std::array<std::int16_t, kMpegAtracSamples * 2u> pcm_scratch{};
+        if (state->audio_unit.has_value() && out_buf != 0u) {
+            decoded = decode_mpeg_atrac_frame(*state, *state->audio_unit, pcm_scratch.data());
+            if (decoded) {
+                if (std::uint8_t *dst = rt.memory().raw_pointer(out_buf, kMpegAtracSamples * 4u)) {
+                    std::memcpy(dst, pcm_scratch.data(), kMpegAtracSamples * 4u);
+                } else {
+                    const auto *bytes = reinterpret_cast<const std::uint8_t *>(pcm_scratch.data());
+                    for (std::uint32_t i = 0; i < kMpegAtracSamples * 4u; ++i) rt.memory().store8(out_buf + i, bytes[i]);
+                }
+            }
+        }
+#endif
+        state->audio_unit.reset();
+        if (!decoded && out_buf != 0u) rt.memory().zero(out_buf, kMpegAtracSamples * 4u);
         kernel().finish(ctx, 0u);
     });
     hle.bind("sceMpeg", 0xFE246728u, "sceMpegGetAvcAu", [](Runtime &rt, AllegrexContext &ctx) {

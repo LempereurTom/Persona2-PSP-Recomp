@@ -1,5 +1,6 @@
 #include "p2_sdl_host.hpp"
 #include "p2_discord_rpc.hpp"
+#include "p2_hle.hpp"
 #include "p2_prompt_glyphs.hpp"
 
 #if defined(P2_HAS_SDL3)
@@ -47,7 +48,7 @@ constexpr std::array<ResolutionPreset, 6> kResolutions{{
 }};
 
 constexpr int kTab0ItemCount = 13;
-constexpr int kTab1ItemCount = 12;
+constexpr int kTab1ItemCount = 11;
 constexpr int kControlsVisibleRows = 10;
 constexpr int kTab2ItemCount = kGameActionCount + 2; // 16 actions + Reset Controls + Save & Back
 
@@ -69,7 +70,6 @@ constexpr std::array<const char *, kTab0ItemCount> kTab0Labels{{
 
 constexpr std::array<const char *, kTab1ItemCount> kTab1Labels{{
     "Game Sim Speed",
-    "Fast Loading",
     "VSync",
     "FPS Overlay",
     "Prompt Style",
@@ -315,22 +315,6 @@ SdlHost::~SdlHost() {
     shutdown();
 }
 
-void SdlHost::note_disc_io() noexcept {
-    last_disc_io_ms_.store(steady_now_ms(), std::memory_order_relaxed);
-}
-
-bool SdlHost::is_fast_loading() const noexcept {
-    if (!settings_.fast_loading || settings_open_) return false;
-    if (audio_rings_busy_.load(std::memory_order_relaxed)) return false;
-    const std::int64_t now = steady_now_ms();
-    // Never turbo-pace while audio is queued or played recently (keeps fade-ins, BGM, and menus glitch-free).
-    const std::int64_t audio_age = now - last_active_audio_ms_.load(std::memory_order_relaxed);
-    if (audio_age >= 0 && audio_age <= 1500) return false;
-    const std::int64_t disc_age = now - last_disc_io_ms_.load(std::memory_order_relaxed);
-    if (disc_age >= 0 && disc_age <= 200) return true;
-    return (active_backend_ == 0) && (black_frame_streak_ >= 6u);
-}
-
 ControllerFamily SdlHost::resolved_prompt_family() const {
     switch (settings_.prompt_style) {
     case 1: return ControllerFamily::PlayStation;
@@ -405,7 +389,6 @@ void SdlHost::load_config() {
             settings_.xbrz_scale = (val == 2 || val == 3 || val == 4 || val == 5 || val == 6) ? val : 0;
         }
         else if (key == "shader_preset") settings_.shader_preset = std::clamp(val, 0, 8);
-        else if (key == "fast_loading") settings_.fast_loading = (val != 0);
         else if (key == "audio_quality") settings_.audio_quality = std::clamp(val, 0, 1);
         else if (key == "prompt_style") settings_.prompt_style = std::clamp(val, 0, 4);
         else if (key == "show_control_hints") settings_.show_control_hints = (val != 0);
@@ -454,7 +437,6 @@ void SdlHost::save_config() const {
         << "hd_textures=" << (settings_.hd_textures ? 1 : 0) << "\n"
         << "xbrz_scale=" << settings_.xbrz_scale << "\n"
         << "shader_preset=" << settings_.shader_preset << "\n"
-        << "fast_loading=" << (settings_.fast_loading ? 1 : 0) << "\n"
         << "audio_quality=" << settings_.audio_quality << "\n"
         << "prompt_style=" << settings_.prompt_style << "\n"
         << "show_control_hints=" << (settings_.show_control_hints ? 1 : 0) << "\n";
@@ -486,6 +468,7 @@ void SdlHost::apply_framerate_setting() {
         break;
     }
     last_present_ = std::chrono::steady_clock::now();
+    kernel().set_real_time_pacing(lock_30hz_ && (settings_.sim_speed_mode == 0) && !headless_);
     update_title();
 }
 
@@ -641,8 +624,6 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     capturing_action_ = -1;
     capturing_pad_ = false;
     black_frame_streak_ = 0u;
-    last_disc_io_ms_.store(0, std::memory_order_relaxed);
-    last_active_audio_ms_.store(0, std::memory_order_relaxed);
 
     dump_frame_path_.clear();
     if (const char *dump_env = std::getenv("P2_DUMP_FRAME"); dump_env != nullptr && dump_env[0] != '\0') {
@@ -877,23 +858,22 @@ void SdlHost::adjust_menu_item(int index, int delta) {
     } else if (menu_tab_ == 1) {
         switch (index) {
         case 0: settings_.sim_speed_mode = wrap_index(settings_.sim_speed_mode, delta, 2); break;
-        case 1: settings_.fast_loading = !settings_.fast_loading; break;
-        case 2: settings_.vsync = !settings_.vsync; break;
-        case 3: settings_.show_fps_hud = !settings_.show_fps_hud; break;
-        case 4: settings_.prompt_style = wrap_index(settings_.prompt_style, delta, 5); break;
-        case 5: settings_.show_control_hints = !settings_.show_control_hints; break;
-        case 6: settings_.audio_quality = wrap_index(settings_.audio_quality, delta, 2); break;
-        case 7:
+        case 1: settings_.vsync = !settings_.vsync; break;
+        case 2: settings_.show_fps_hud = !settings_.show_fps_hud; break;
+        case 3: settings_.prompt_style = wrap_index(settings_.prompt_style, delta, 5); break;
+        case 4: settings_.show_control_hints = !settings_.show_control_hints; break;
+        case 5: settings_.audio_quality = wrap_index(settings_.audio_quality, delta, 2); break;
+        case 6:
             settings_.master_volume = std::clamp(settings_.master_volume + delta * 10, 0, 100);
             if (settings_.master_volume > 0 && settings_.muted && delta > 0) settings_.muted = false;
             break;
-        case 8: settings_.muted = !settings_.muted; break;
-        case 9: settings_.discord_rpc = !settings_.discord_rpc; break;
-        case 10:
+        case 7: settings_.muted = !settings_.muted; break;
+        case 8: settings_.discord_rpc = !settings_.discord_rpc; break;
+        case 9:
             settings_ = DisplaySettings{};
             resize_win = true;
             break;
-        case 11:
+        case 10:
             settings_open_ = false;
             eat_game_input_ = true;
             last_ui_activity_ = std::chrono::steady_clock::now();
@@ -1546,17 +1526,16 @@ void SdlHost::render_overlay(int backend_kind) {
             } else {
                 switch (i) {
                 case 0: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.sim_speed_mode == 0 ? "1.0x Normal (30Hz)" : "Unlocked Speed"); break;
-                case 1: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.fast_loading ? "On (Turbo Load)" : "Off"); break;
-                case 2: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.vsync ? "On" : "Off"); break;
-                case 3: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.show_fps_hud ? "On" : "Off"); break;
-                case 4: std::snprintf(val_buf, sizeof(val_buf), "< %s >", prompt_style_label(settings_.prompt_style, input_.detected_controller_family())); break;
-                case 5: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.show_control_hints ? "On" : "Off"); break;
-                case 6: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.audio_quality == 1 ? "Hi-Fi (Clean)" : "Standard"); break;
-                case 7: std::snprintf(val_buf, sizeof(val_buf), "< %d%% >", settings_.master_volume); break;
-                case 8: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.muted ? "Muted" : "Active"); break;
-                case 9: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.discord_rpc ? "Active" : "Off"); break;
-                case 10: std::snprintf(val_buf, sizeof(val_buf), "[Restore Defaults]"); break;
-                case 11: std::snprintf(val_buf, sizeof(val_buf), "[Save & Back]"); break;
+                case 1: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.vsync ? "On" : "Off"); break;
+                case 2: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.show_fps_hud ? "On" : "Off"); break;
+                case 3: std::snprintf(val_buf, sizeof(val_buf), "< %s >", prompt_style_label(settings_.prompt_style, input_.detected_controller_family())); break;
+                case 4: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.show_control_hints ? "On" : "Off"); break;
+                case 5: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.audio_quality == 1 ? "Hi-Fi (Clean)" : "Standard"); break;
+                case 6: std::snprintf(val_buf, sizeof(val_buf), "< %d%% >", settings_.master_volume); break;
+                case 7: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.muted ? "Muted" : "Active"); break;
+                case 8: std::snprintf(val_buf, sizeof(val_buf), "< %s >", settings_.discord_rpc ? "Active" : "Off"); break;
+                case 9: std::snprintf(val_buf, sizeof(val_buf), "[Restore Defaults]"); break;
+                case 10: std::snprintf(val_buf, sizeof(val_buf), "[Save & Back]"); break;
                 default: break;
                 }
             }
@@ -1691,17 +1670,17 @@ void SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
 #endif
 }
 
-void SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode) {
+void SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync) {
     if (active_backend_ == 2) {
         vulkan_gpu_.render_scene_pass(interp_t, frame_gen_mode);
         render_overlay(2);
         if (interp_t >= 0.999f) maybe_dump_hw_frame();
-        vulkan_gpu_.present();
+        vulkan_gpu_.present(allow_vsync);
     } else {
         d3d11_gpu_.render_scene_pass(interp_t, frame_gen_mode);
         render_overlay(1);
         if (interp_t >= 0.999f) maybe_dump_hw_frame();
-        d3d11_gpu_.present();
+        d3d11_gpu_.present(allow_vsync);
     }
 }
 
@@ -1804,18 +1783,17 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
         d3d11_gpu_.begin_display_frame(memory, fb_addr, stride, format, frame_rgba_.data());
     }
 
-    const bool fast_load = is_fast_loading();
-    const bool unlock_all = (settings_.sim_speed_mode == 1) || !lock_30hz_ || fast_load;
+    const bool unlock_all = (settings_.sim_speed_mode == 1) || !lock_30hz_;
     int subframes = 1;
     double sub_hz = target_hz_;
-    if (!fast_load && settings_.sim_speed_mode == 0 && lock_30hz_) {
+    if (settings_.sim_speed_mode == 0 && lock_30hz_) {
         if (settings_.framerate_mode == 1) { subframes = 2; sub_hz = 60.0; }
         else if (settings_.framerate_mode == 2) { subframes = 4; sub_hz = 120.0; }
         else { subframes = 1; sub_hz = 30.0; }
     }
 
     const auto sub_period = std::chrono::microseconds(static_cast<std::int64_t>(1'000'000.0 / sub_hz));
-    const auto base_time = last_present_;
+    const auto base_time = std::chrono::steady_clock::now();
     if (!hw_active && subframes > 1 && have_prev_frame_ && settings_.frame_gen == 1) {
         interpolator_.prepare_motion(prev_frame_rgba_.data(), frame_rgba_.data(),
             static_cast<int>(kPspWidth), static_cast<int>(kPspHeight));
@@ -1825,8 +1803,11 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
         const auto sub_deadline = base_time + sub_period * (s + 1);
         pump_events(true);
         const float t = static_cast<float>(s + 1) / static_cast<float>(subframes);
+        // When VSync is enabled in 60 FPS mode (2 subframes), Present(1) itself paces ~16.67ms cleanly;
+        // combining sleep_until_precise + Present(1) risks missing the next VSync window and dropping to ~47 FPS.
+        const bool hw_vsync_pacer = hw_active && settings_.vsync && (subframes == 2) && !unlock_all;
         if (hw_active) {
-            render_and_present_hw(t, settings_.frame_gen);
+            render_and_present_hw(t, settings_.frame_gen, hw_vsync_pacer);
         } else {
             const std::uint32_t *sub_src = frame_rgba_.data();
             if (have_prev_frame_ && settings_.frame_gen == 1) {
@@ -1839,7 +1820,7 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
             }
             render_and_present_pixels(sub_src);
         }
-        pace_subframe(sub_deadline, !unlock_all);
+        pace_subframe(sub_deadline, !unlock_all && !hw_vsync_pacer);
     }
 
     const auto final_deadline = base_time + sub_period * subframes;
@@ -1850,7 +1831,9 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
         prev_frame_rgba_ = frame_rgba_;
         have_prev_frame_ = true;
     }
-    pace_subframe(final_deadline, !unlock_all);
+    // Kernel real-time pacing locks guest virtual time (including 44.1kHz audio) at 1.000x;
+    // do not add a second competing end-of-frame sleep on top of it.
+    pace_subframe(final_deadline, false);
 #endif
 }
 
@@ -1885,18 +1868,7 @@ void SdlHost::queue_audio(const std::int16_t *pcm_stereo, std::size_t frames) {
 
 void SdlHost::queue_channel_audio(std::size_t channel, const std::int16_t *pcm_stereo, std::size_t frames) {
     if (audio_stream_ == nullptr || pcm_stereo == nullptr || frames == 0u) return;
-    bool has_energy = false;
-    for (std::size_t i = 0; i < frames * 2u; i += 4u) {
-        if (pcm_stereo[i] != 0) {
-            has_energy = true;
-            break;
-        }
-    }
     const std::int64_t now_ms = steady_now_ms();
-    if (has_energy || frames >= 1024u) {
-        last_active_audio_ms_.store(now_ms, std::memory_order_relaxed);
-    }
-
     const std::size_t ch = channel < kAudioChannels ? channel : 0u;
     if (frames > AudioRing::kCapacityFrames) {
         pcm_stereo += (frames - AudioRing::kCapacityFrames) * 2u;
@@ -1905,14 +1877,27 @@ void SdlHost::queue_channel_audio(std::size_t channel, const std::int16_t *pcm_s
     std::lock_guard<std::mutex> lock(audio_mutex_);
     AudioRing &ring = audio_rings_[ch];
     // Large soft cap avoids abrupt drops on normal frame jitter; overflow drops only if critically behind.
-    constexpr std::size_t kHardLatencyFrames = 26460u; // ~600 ms
+    constexpr std::size_t kHardLatencyFrames = 35280u; // ~800 ms
+    std::size_t dropped = 0u;
     if (ring.count + frames > kHardLatencyFrames) {
         const std::size_t target_keep = 8820u; // ~200 ms after catch-up
         if (ring.count > target_keep) {
-            const std::size_t drop = ring.count - target_keep;
-            ring.read_pos = (ring.read_pos + drop) % AudioRing::kCapacityFrames;
-            ring.count -= drop;
+            dropped = ring.count - target_keep;
+            ring.read_pos = (ring.read_pos + dropped) % AudioRing::kCapacityFrames;
+            ring.count -= dropped;
             ring.fade_gain = 0.0f; // smooth fade-in prevents step pop after catch-up
+        }
+    }
+    static const bool trace_sync = (std::getenv("P2_TRACE_AUDIO_SYNC") != nullptr);
+    if (trace_sync && ch == 1u) {
+        static std::int64_t prev_ms = 0;
+        static int logs = 0;
+        const std::int64_t dt = (prev_ms > 0) ? (now_ms - prev_ms) : 0;
+        prev_ms = now_ms;
+        if (logs < 80 || dt > 70 || dropped > 0u || ring.count < 512u) {
+            ++logs;
+            std::cout << "[audio-sync] push ch=1 dt=" << dt << "ms pre=" << ring.count
+                      << " frames=" << frames << " drop=" << dropped << " t=" << now_ms << "\n";
         }
     }
     for (std::size_t i = 0u; i < frames; ++i) {
@@ -1923,7 +1908,6 @@ void SdlHost::queue_channel_audio(std::size_t channel, const std::int16_t *pcm_s
     }
     ring.count += frames;
     ring.last_push_ms = now_ms;
-    audio_rings_busy_.store(true, std::memory_order_relaxed);
 }
 
 void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
@@ -1937,6 +1921,7 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
     constexpr std::size_t kChunk = 512u;
     std::array<float, kChunk * 2u> mix{};
     const std::int64_t now_ms = steady_now_ms();
+    static const bool trace_sync = (std::getenv("P2_TRACE_AUDIO_SYNC") != nullptr);
 
     while (remaining > 0u) {
         const std::size_t chunk = remaining < kChunk ? remaining : kChunk;
@@ -1956,18 +1941,16 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
                     ring.hold_r = 0.0f;
                     continue;
                 }
-                // Wait once at stream start until ~35ms (1536 frames) is buffered (or push stalled >=35ms)
-                // so BGM/voices absorb OS audio callback jitter cleanly without underrun skips.
-                if (!ring.was_active && ring.count > 0u && ring.count < 1536u &&
-                    (now_ms - ring.last_push_ms) < 35) {
-                    continue;
-                }
 
                 // Never under-clock (step < 1.0) during normal playback; gently trim only if buffered latency grows high.
-                const double step = (ring.count > 12000u) ? 1.015 : 1.0;
+                const double step = (ring.count > 10000u) ? 1.006 : 1.0;
 
                 for (std::size_t i = 0u; i < chunk; ++i) {
                     if (ring.count == 0u) {
+                        if (trace_sync && ch == 1u && ring.was_active) {
+                            std::cout << "[audio-sync] UNDERRUN ch=1 at sample=" << i << "/" << chunk
+                                      << " since_push=" << (now_ms - ring.last_push_ms) << "ms\n";
+                        }
                         ring.fade_gain = std::max(0.0f, ring.fade_gain - (1.0f / 64.0f));
                         if (ring.fade_gain > 0.0f) {
                             mix[i * 2u] += ring.hold_l * ring.fade_gain;
@@ -2013,14 +1996,6 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
                     }
                 }
             }
-            bool any_busy = false;
-            for (const auto &r : audio_rings_) {
-                if (r.count > 0u) {
-                    any_busy = true;
-                    break;
-                }
-            }
-            audio_rings_busy_.store(any_busy, std::memory_order_relaxed);
         }
 
         for (std::size_t i = 0u; i < chunk; ++i) {

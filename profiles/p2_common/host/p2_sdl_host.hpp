@@ -38,9 +38,6 @@ public:
     [[nodiscard]] double measured_fps() const noexcept { return measured_fps_; }
     [[nodiscard]] SoftwareGpu &gpu() noexcept { return gpu_; }
 
-    void note_disc_io() noexcept;
-    [[nodiscard]] bool is_fast_loading() const noexcept;
-
     PadSnapshot poll_input();
     void present_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr, std::uint32_t stride,
         std::uint32_t format, std::uint32_t sync = 1u);
@@ -61,7 +58,7 @@ private:
     void apply_auto_input(PadSnapshot &snap) const;
     void pace_subframe(std::chrono::steady_clock::time_point deadline, bool limit_fps);
     void render_and_present_pixels(const std::uint32_t *src_rgba);
-    void render_and_present_hw(float interp_t, int frame_gen_mode);
+    void render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync = true);
     void update_title();
     void maybe_dump_frame(std::size_t non_black_pixels);
     void maybe_dump_hw_frame();
@@ -90,7 +87,6 @@ private:
         bool hd_textures{true};
         int xbrz_scale{2};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ, 5:MMPX 2x, 6:Eagle 2x
         int shader_preset{2};  // 0..8 (Off, FXAA, Persona Vibrance, CRT, Bloom, Cel Ink, LCD, Warm Film, CAS)
-        bool fast_loading{true};
         int audio_quality{1};  // 0:Standard, 1:Hi-Fi Clean (Float + Soft-Limiter)
         int prompt_style{0};   // 0:Auto, 1:PlayStation, 2:Xbox, 3:Nintendo Switch, 4:PSP Classic
         bool show_control_hints{true};
@@ -139,10 +135,6 @@ private:
     std::uint32_t last_fb_addr_{};
     bool last_fb_was_sync0_{false};
     std::uint32_t black_frame_streak_{0u};
-
-    std::atomic<std::int64_t> last_disc_io_ms_{0};
-    std::atomic<std::int64_t> last_active_audio_ms_{0};
-    std::atomic<bool> audio_rings_busy_{false};
 
     psprecomp::GuestMemory *memory_{};
     SDL_Window *window_{};

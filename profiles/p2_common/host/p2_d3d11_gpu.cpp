@@ -1599,10 +1599,10 @@ void D3D11GpuBackend::flush_overlay() {
 #endif
 }
 
-void D3D11GpuBackend::present() {
+void D3D11GpuBackend::present(bool allow_vsync) {
 #if defined(_WIN32)
     if (!active()) return;
-    impl_->swapchain->Present(settings_.vsync ? 1u : 0u, 0u);
+    impl_->swapchain->Present((allow_vsync && settings_.vsync) ? 1u : 0u, 0u);
 #endif
 }
 

@@ -478,12 +478,6 @@ bool Kernel::pace_to_real_time() {
     }
     using Clock = std::chrono::steady_clock;
     const Clock::time_point now = Clock::now();
-    if (fast_load_check_ && fast_load_check_()) {
-        pacing_started_ = true;
-        pacing_real_base_ = now;
-        pacing_virtual_base_ = now_us_;
-        return false;
-    }
     if (!pacing_started_) {
         pacing_started_ = true;
         pacing_real_base_ = now;
@@ -493,12 +487,21 @@ bool Kernel::pace_to_real_time() {
     const std::int64_t real_us = std::chrono::duration_cast<std::chrono::microseconds>(now - pacing_real_base_).count();
     const std::int64_t virtual_us = static_cast<std::int64_t>(now_us_ - pacing_virtual_base_);
     const std::int64_t ahead_us = virtual_us - real_us;
-    constexpr std::int64_t kMinSleepUs = 1000;
+    constexpr std::int64_t kMinSleepUs = 500;
     constexpr std::int64_t kMaxSleepUs = 100000;
-    constexpr std::int64_t kMaxLagUs = 100000;
+    constexpr std::int64_t kMaxLagUs = 150000;
     if (ahead_us >= kMinSleepUs) {
         const Clock::time_point wake = now + std::chrono::microseconds(std::min(ahead_us, kMaxSleepUs));
-        std::this_thread::sleep_until(wake);
+        for (;;) {
+            const auto cur = Clock::now();
+            if (cur >= wake) break;
+            const auto rem = wake - cur;
+            if (rem > std::chrono::milliseconds(2)) {
+                std::this_thread::sleep_for(rem - std::chrono::microseconds(1800));
+            } else {
+                std::this_thread::yield();
+            }
+        }
     } else if (ahead_us < -kMaxLagUs) {
         pacing_real_base_ = now;
         pacing_virtual_base_ = now_us_;

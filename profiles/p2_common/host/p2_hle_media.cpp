@@ -370,8 +370,12 @@ void register_media(HleRegistrar &hle) {
         if (audio.queued_until_us < now) audio.queued_until_us = now;
         const std::uint64_t finish_us = audio.queued_until_us + duration_us;
         audio.queued_until_us = finish_us;
-        if (blocking && finish_us > now + duration_us) {
-            kernel().delay_current(ctx, finish_us - now - duration_us, samples);
+        // Buffer ~135ms ahead on large streams so GPU/disc frame hitches never starve the audio ring.
+        const std::uint64_t max_ahead_us = (samples >= 1024u)
+            ? std::min<std::uint64_t>(duration_us * 3u, 135'000u)
+            : std::min<std::uint64_t>(duration_us * 2u, 45'000u);
+        if (blocking && finish_us > now + max_ahead_us) {
+            kernel().delay_current(ctx, finish_us - now - max_ahead_us, samples);
             return;
         }
         kernel().finish(ctx, samples);

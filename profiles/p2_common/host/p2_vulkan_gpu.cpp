@@ -1316,7 +1316,8 @@ void VulkanGpuBackend::flush_overlay() {
 #endif
 }
 
-void VulkanGpuBackend::present() {
+void VulkanGpuBackend::present(bool allow_vsync) {
+    (void)allow_vsync;
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     if (!active() || impl_->frame_cmd == nullptr) return;
     SDL_GPUTexture *swap_tex = nullptr;
