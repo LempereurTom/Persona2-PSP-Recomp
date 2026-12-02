@@ -666,9 +666,13 @@ struct D3D11GpuBackend::Impl {
     ID3D11Texture2D *font_tex{};
     ID3D11ShaderResourceView *font_srv{};
 
-    // Fallback EDRAM CPU upload texture + prev-frame history texture for GPU Frame Gen.
+    // Fallback EDRAM CPU upload texture + immutable curr/prev snapshots for GPU Frame Gen & display ticks.
     ID3D11Texture2D *edram_tex{};
     ID3D11ShaderResourceView *edram_srv{};
+    ID3D11Texture2D *curr_scene_tex{};
+    ID3D11ShaderResourceView *curr_scene_srv{};
+    int curr_scene_w{};
+    int curr_scene_h{};
     ID3D11Texture2D *prev_scene_tex{};
     ID3D11ShaderResourceView *prev_scene_srv{};
     int prev_scene_w{};
@@ -975,33 +979,35 @@ struct D3D11GpuBackend::Impl {
         return &textures.emplace(cache_key, gpu_tex).first->second;
     }
 
-    void snapshot_prev_scene() {
-        if (active_scene_srv == nullptr || active_scene_w <= 0 || active_scene_h <= 0) return;
+    void latch_scene_snapshot(ID3D11ShaderResourceView *src_srv, int w, int h) {
+        if (src_srv == nullptr || w <= 0 || h <= 0) return;
         ID3D11Resource *src_res = nullptr;
-        active_scene_srv->GetResource(&src_res);
+        src_srv->GetResource(&src_res);
         if (src_res == nullptr) return;
 
-        if (prev_scene_tex == nullptr || prev_scene_w != active_scene_w || prev_scene_h != active_scene_h) {
-            safe_release(prev_scene_tex);
-            safe_release(prev_scene_srv);
+        if (curr_scene_tex == nullptr || curr_scene_w != w || curr_scene_h != h) {
+            safe_release(curr_scene_srv);
+            safe_release(curr_scene_tex);
             D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(active_scene_w);
-            desc.Height = static_cast<UINT>(active_scene_h);
+            desc.Width = static_cast<UINT>(w);
+            desc.Height = static_cast<UINT>(h);
             desc.MipLevels = 1;
             desc.ArraySize = 1;
             desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             desc.SampleDesc.Count = 1;
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(dev->CreateTexture2D(&desc, nullptr, &prev_scene_tex))) {
-                dev->CreateShaderResourceView(prev_scene_tex, nullptr, &prev_scene_srv);
-                prev_scene_w = active_scene_w;
-                prev_scene_h = active_scene_h;
+            if (SUCCEEDED(dev->CreateTexture2D(&desc, nullptr, &curr_scene_tex))) {
+                dev->CreateShaderResourceView(curr_scene_tex, nullptr, &curr_scene_srv);
+                curr_scene_w = w;
+                curr_scene_h = h;
             }
         }
-        if (prev_scene_tex != nullptr) {
-            ctx->CopyResource(prev_scene_tex, src_res);
-            have_prev_scene = true;
+        if (curr_scene_tex != nullptr && curr_scene_srv != nullptr) {
+            ctx->CopyResource(curr_scene_tex, src_res);
+            active_scene_srv = curr_scene_srv;
+            active_scene_w = w;
+            active_scene_h = h;
         }
         src_res->Release();
     }
@@ -1086,7 +1092,7 @@ bool D3D11GpuBackend::initialize(SDL_Window *window, const std::string &game_tit
     const auto compile_shader = [](const char *src, const char *entry, const char *target, ID3DBlob **blob) -> bool {
         ID3DBlob *err = nullptr;
         HRESULT res = D3DCompile(src, std::strlen(src), nullptr, nullptr, nullptr, entry, target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, blob, &err);
+            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, blob, &err);
         if (FAILED(res)) {
             if (err != nullptr) {
                 std::cerr << "[d3d11] Shader error (" << entry << "): "
@@ -1262,14 +1268,34 @@ void D3D11GpuBackend::shutdown() {
 #if defined(_WIN32)
     if (impl_ == nullptr) return;
     tex_pack_.shutdown();
+    if (impl_->swapchain != nullptr) {
+        impl_->swapchain->SetFullscreenState(FALSE, nullptr);
+    }
+    if (impl_->ctx != nullptr) {
+        impl_->ctx->ClearState();
+        impl_->ctx->Flush();
+    }
     impl_->destroy_targets();
     impl_->destroy_textures();
     for (auto &[k, s] : impl_->ds_cache) { (void)k; safe_release(s); }
     impl_->ds_cache.clear();
     for (auto &[k, s] : impl_->blend_cache) { (void)k; safe_release(s); }
     impl_->blend_cache.clear();
+    safe_release(impl_->curr_scene_srv); impl_->curr_scene_srv = nullptr;
+    safe_release(impl_->curr_scene_tex); impl_->curr_scene_tex = nullptr;
     safe_release(impl_->prev_scene_srv); impl_->prev_scene_srv = nullptr;
     safe_release(impl_->prev_scene_tex); impl_->prev_scene_tex = nullptr;
+    impl_->curr_scene_w = 0;
+    impl_->curr_scene_h = 0;
+    impl_->prev_scene_w = 0;
+    impl_->prev_scene_h = 0;
+    impl_->active_scene_srv = nullptr;
+    impl_->active_scene_w = static_cast<int>(kNativeW);
+    impl_->active_scene_h = static_cast<int>(kNativeH);
+    impl_->have_prev_scene = false;
+    impl_->draw_serial = 0u;
+    impl_->ge_verts.clear();
+    impl_->ui_verts.clear();
     safe_release(impl_->edram_srv); impl_->edram_srv = nullptr;
     safe_release(impl_->edram_tex); impl_->edram_tex = nullptr;
     safe_release(impl_->font_srv); impl_->font_srv = nullptr;
@@ -1552,19 +1578,42 @@ void D3D11GpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory, 
 #else
     (void)memory; (void)stride; (void)format;
     if (!active()) return;
-    impl_->snapshot_prev_scene();
+    // Rotate previous immutable curr_scene into prev_scene cleanly (pointer + size swap when matching).
+    if (impl_->curr_scene_tex != nullptr && impl_->curr_scene_w > 0 && impl_->curr_scene_h > 0) {
+        if (impl_->prev_scene_tex == nullptr || impl_->prev_scene_w != impl_->curr_scene_w || impl_->prev_scene_h != impl_->curr_scene_h) {
+            safe_release(impl_->prev_scene_tex);
+            safe_release(impl_->prev_scene_srv);
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(impl_->curr_scene_w);
+            desc.Height = static_cast<UINT>(impl_->curr_scene_h);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(impl_->dev->CreateTexture2D(&desc, nullptr, &impl_->prev_scene_tex))) {
+                impl_->dev->CreateShaderResourceView(impl_->prev_scene_tex, nullptr, &impl_->prev_scene_srv);
+                impl_->prev_scene_w = impl_->curr_scene_w;
+                impl_->prev_scene_h = impl_->curr_scene_h;
+            }
+        }
+        if (impl_->prev_scene_tex != nullptr) {
+            std::swap(impl_->curr_scene_tex, impl_->prev_scene_tex);
+            std::swap(impl_->curr_scene_srv, impl_->prev_scene_srv);
+            std::swap(impl_->curr_scene_w, impl_->prev_scene_w);
+            std::swap(impl_->curr_scene_h, impl_->prev_scene_h);
+            impl_->have_prev_scene = true;
+        }
+    }
 
     const std::uint32_t norm = fb_addr & 0x1FFFFFFFu;
     auto it = impl_->targets.find(norm);
     if (it != impl_->targets.end() && it->second.drawn_this_frame && it->second.srv != nullptr) {
-        impl_->active_scene_srv = it->second.srv;
-        impl_->active_scene_w = it->second.w;
-        impl_->active_scene_h = it->second.h;
+        impl_->latch_scene_snapshot(it->second.srv, it->second.w, it->second.h);
     } else if (fallback_rgba != nullptr && impl_->edram_tex != nullptr) {
         impl_->ctx->UpdateSubresource(impl_->edram_tex, 0, nullptr, fallback_rgba, kNativeW * 4u, 0);
-        impl_->active_scene_srv = impl_->edram_srv;
-        impl_->active_scene_w = static_cast<int>(kNativeW);
-        impl_->active_scene_h = static_cast<int>(kNativeH);
+        impl_->latch_scene_snapshot(impl_->edram_srv, static_cast<int>(kNativeW), static_cast<int>(kNativeH));
     }
 
     for (auto &[addr, rt] : impl_->targets) {
@@ -1786,10 +1835,13 @@ void D3D11GpuBackend::flush_overlay() {
 #endif
 }
 
-void D3D11GpuBackend::present(bool allow_vsync) {
+bool D3D11GpuBackend::present(bool allow_vsync) {
 #if defined(_WIN32)
-    if (!active()) return;
-    impl_->swapchain->Present((allow_vsync && settings_.vsync) ? 1u : 0u, 0u);
+    if (!active()) return false;
+    return impl_->swapchain->Present((allow_vsync && settings_.vsync) ? 1u : 0u, 0u) == S_OK;
+#else
+    (void)allow_vsync;
+    return false;
 #endif
 }
 

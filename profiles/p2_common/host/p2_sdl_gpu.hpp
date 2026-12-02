@@ -13,14 +13,16 @@ struct SDL_Window;
 
 namespace p2_psp::gpu {
 
-// Vulkan Hardware GPU Renderer & Post-Processing Pipeline powered by SDL3's
-// native GPU API ("vulkan" driver) with precompiled SPIR-V shaders.
-class VulkanGpuBackend {
-public:
-    VulkanGpuBackend();
-    ~VulkanGpuBackend();
+enum class SdlGpuDriver { Vulkan, Direct3D12 };
 
-    bool initialize(SDL_Window *window, const std::string &game_title, const HwGpuSettings &settings);
+// Shared rendering through SDL's Vulkan and native Direct3D 12 drivers.
+class SdlGpuBackend {
+public:
+    SdlGpuBackend();
+    ~SdlGpuBackend();
+
+    bool initialize(SDL_Window *window, const std::string &game_title, const HwGpuSettings &settings,
+        SdlGpuDriver driver);
     void shutdown();
     [[nodiscard]] bool active() const noexcept;
 
@@ -39,7 +41,7 @@ public:
     void stroke_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
     void draw_text(float x, float y, const char *text, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
     void flush_overlay();
-    void present(bool allow_vsync = true);
+    bool present(bool allow_vsync = true);
     bool capture_backbuffer_rgba(std::vector<std::uint32_t> &out_rgba, int &out_w, int &out_h);
 
     [[nodiscard]] int output_width() const noexcept { return out_w_; }

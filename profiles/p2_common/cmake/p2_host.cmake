@@ -1,4 +1,11 @@
 set(P2_COMMON_HOST_DIR "${PROJECT_SOURCE_DIR}/profiles/p2_common/host")
+option(P2_COPY_WINDOWS_RUNTIME_DEPS "Stage MinGW runtime DLLs beside the Windows game executable" ON)
+
+if(PSPRECOMP_BUILD_TESTS AND PSPRECOMP_BUILD_PROFILE_TESTS)
+    add_executable(p2_display_schedule_tests "${P2_COMMON_HOST_DIR}/../tests/display_schedule_tests.cpp")
+    target_include_directories(p2_display_schedule_tests PRIVATE "${P2_COMMON_HOST_DIR}")
+    add_test(NAME p2_display_schedule_tests COMMAND p2_display_schedule_tests)
+endif()
 
 function(p2_configure_host_target target_name)
     target_sources(${target_name} PRIVATE
@@ -21,7 +28,7 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_xbrz.cpp"
         "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_d3d11_gpu.cpp"
-        "${P2_COMMON_HOST_DIR}/p2_vulkan_gpu.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_sdl_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
         "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
@@ -71,6 +78,10 @@ function(p2_configure_host_target target_name)
         target_compile_definitions(${target_name} PRIVATE P2_HAS_SDL3=1)
         find_program(P2_GLSLANG_VALIDATOR NAMES glslangValidator HINTS "${_p2_mingw_bin}" "C:/msys64/ucrt64/bin")
         if(P2_GLSLANG_VALIDATOR)
+            if(WIN32)
+                find_program(P2_SPIRV_CROSS NAMES spirv-cross HINTS "${_p2_mingw_bin}")
+                find_program(P2_DXC NAMES dxc)
+            endif()
             set(_p2_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders/${target_name}")
             file(MAKE_DIRECTORY "${_p2_spv_dir}")
             set(_p2_spv_headers)
@@ -93,10 +104,38 @@ function(p2_configure_host_target target_name)
                     DEPENDS "${_src_path}"
                     COMMENT "Compiling SPIR-V shader ${_src_name} for ${target_name}")
                 list(APPEND _p2_spv_headers "${_hdr_path}")
+                if(WIN32 AND P2_SPIRV_CROSS AND P2_DXC)
+                    string(REGEX REPLACE "_spv\\.hpp$" "" _shader_name "${_hdr_name}")
+                    string(REPLACE "Spv" "Dxil" _dxil_var "${_var_name}")
+                    set(_dxil_hdr "${_p2_spv_dir}/${_shader_name}_dxil.hpp")
+                    set(_spirv_bin "${_p2_spv_dir}/${_shader_name}.spv")
+                    set(_hlsl "${_p2_spv_dir}/${_shader_name}.hlsl")
+                    if(_src_name MATCHES "\\.vert$")
+                        set(_shader_profile vs_6_0)
+                    else()
+                        set(_shader_profile ps_6_0)
+                    endif()
+                    # SPIRV-Cross preserves GLSL descriptor sets as HLSL register spaces.
+                    add_custom_command(
+                        OUTPUT "${_dxil_hdr}"
+                        BYPRODUCTS "${_spirv_bin}" "${_hlsl}"
+                        COMMAND "${P2_GLSLANG_VALIDATOR}" -V "${_src_path}" -o "${_spirv_bin}"
+                        COMMAND "${P2_SPIRV_CROSS}" "${_spirv_bin}" --hlsl --shader-model 60 --output "${_hlsl}"
+                        COMMAND "${P2_DXC}" -E main -T "${_shader_profile}" -O3
+                            -Fh "${_dxil_hdr}" -Vn "${_dxil_var}" "${_hlsl}"
+                        DEPENDS "${_src_path}" "${P2_GLSLANG_VALIDATOR}" "${P2_SPIRV_CROSS}" "${P2_DXC}"
+                        VERBATIM
+                        COMMENT "Compiling DXIL shader ${_src_name} for ${target_name}")
+                    list(APPEND _p2_spv_headers "${_dxil_hdr}")
+                endif()
             endforeach()
             target_sources(${target_name} PRIVATE ${_p2_spv_headers})
             target_include_directories(${target_name} PRIVATE "${_p2_spv_dir}")
             target_compile_definitions(${target_name} PRIVATE P2_HAS_VULKAN_GPU=1)
+            if(WIN32 AND P2_SPIRV_CROSS AND P2_DXC)
+                target_compile_definitions(${target_name} PRIVATE P2_HAS_D3D12_GPU=1)
+                message(STATUS "${target_name}: Direct3D 12 enabled with ${P2_DXC}")
+            endif()
         endif()
         if(WIN32 AND TARGET SDL3::SDL3-shared)
             add_custom_command(TARGET ${target_name} POST_BUILD
@@ -107,7 +146,7 @@ function(p2_configure_host_target target_name)
         endif()
     endif()
 
-    if(WIN32 AND MINGW)
+    if(WIN32 AND MINGW AND P2_COPY_WINDOWS_RUNTIME_DEPS)
         get_filename_component(_p2_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND ${CMAKE_COMMAND}

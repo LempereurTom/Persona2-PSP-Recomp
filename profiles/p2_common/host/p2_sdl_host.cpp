@@ -26,12 +26,16 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
-#include <thread>
 
 namespace p2_psp {
 namespace {
 
 constexpr int kGuestAudioRate = 44100;
+#if defined(P2_HAS_D3D12_GPU)
+constexpr int kGpuBackendCount = 4;
+#else
+constexpr int kGpuBackendCount = 3;
+#endif
 
 struct ResolutionPreset {
     int w;
@@ -98,10 +102,19 @@ constexpr float kPanelH = 266.0f;
 
 [[nodiscard]] const char *gpu_backend_label(int backend) noexcept {
     switch (backend) {
+    case 3: return "Direct3D 12 (Hardware)";
     case 2: return "Vulkan (Hardware)";
     case 1: return "Direct3D 11 (Hardware)";
     case 0:
     default: return "Software (CPU)";
+    }
+}
+
+[[nodiscard]] const char *gpu_backend_tag(int backend) noexcept {
+    switch (backend) {
+    case 3: return "D3D12";
+    case 2: return "Vulkan";
+    default: return "D3D11";
     }
 }
 
@@ -277,20 +290,6 @@ void blend_frames_rgba(
     }
 }
 
-void sleep_until_precise(std::chrono::steady_clock::time_point deadline) {
-    using Clock = std::chrono::steady_clock;
-    for (;;) {
-        const auto now = Clock::now();
-        if (now >= deadline) break;
-        const auto rem = deadline - now;
-        if (rem > std::chrono::milliseconds(2)) {
-            std::this_thread::sleep_for(rem - std::chrono::microseconds(1800));
-        } else {
-            std::this_thread::yield();
-        }
-    }
-}
-
 void write_ppm_rgba(const std::string &path, int w, int h, const std::uint32_t *rgba) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) return;
@@ -396,7 +395,7 @@ void SdlHost::load_config() {
         else if (key == "muted") settings_.muted = (val != 0);
         else if (key == "discord_rpc") settings_.discord_rpc = (val != 0);
         else if (key == "discord_app_id") settings_.discord_app_id = val_str;
-        else if (key == "gpu_backend") settings_.gpu_backend = std::clamp(val, 0, 2);
+        else if (key == "gpu_backend") settings_.gpu_backend = std::clamp(val, 0, kGpuBackendCount - 1);
         else if (key == "internal_scale") settings_.internal_scale = std::clamp(val, 1, 4);
         else if (key == "hd_textures") settings_.hd_textures = (val != 0);
         else if (key == "xbrz_scale") {
@@ -420,7 +419,7 @@ void SdlHost::load_config() {
 }
 
 void SdlHost::save_config(bool force_user_save) const {
-    if (headless_) return;
+    if (headless_ || std::getenv("P2_NO_CONFIG_SAVE") != nullptr) return;
     if (!force_user_save && skip_auto_save_) return;
     const auto write_to = [&](const std::string &target_path) {
         std::ofstream out(target_path, std::ios::trunc);
@@ -482,10 +481,15 @@ void SdlHost::apply_framerate_setting() {
         lock_30hz_ = true;
         break;
     }
-    last_present_ = std::chrono::steady_clock::now();
-    fps_window_start_ = last_present_;
+    fps_window_start_ = DisplaySchedule::Clock::now();
+    fps_frames_ = 0u;
+    fps_submitted_ = 0u;
+    have_prev_frame_ = false;
+    display_schedule_.reset();
+    if (have_latched_scene_) display_schedule_.latch(fps_window_start_);
     if (renderer_ != nullptr) {
-        const bool want_sw_vsync = settings_.vsync && (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
+        const bool want_sw_vsync = settings_.fullscreen && settings_.vsync &&
+                                   (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
         SDL_SetRenderVSync(renderer_, want_sw_vsync ? 1 : 0);
     }
     kernel().set_real_time_pacing(lock_30hz_ && (settings_.sim_speed_mode == 0) && !headless_);
@@ -505,21 +509,59 @@ void SdlHost::install_gpu_sinks() {
                 d3d11_gpu_.apply_transfer(*memory_, transfer);
             }
         });
-    } else if (active_backend_ == 2 && vulkan_gpu_.active()) {
+    } else if (active_backend_ >= 2 && sdl_gpu_.active()) {
         gpu_.set_rasterize(false);
         gpu_.ge().set_draw_sink([this](const gpu::DrawCall &call) {
-            if (memory_ != nullptr) vulkan_gpu_.apply_draw(*memory_, call);
+            if (memory_ != nullptr) sdl_gpu_.apply_draw(*memory_, call);
         });
         gpu_.ge().set_transfer_sink([this](const gpu::BlockTransfer &transfer) {
             if (memory_ != nullptr) {
                 gpu_.apply_transfer(*memory_, transfer);
-                vulkan_gpu_.apply_transfer(*memory_, transfer);
+                sdl_gpu_.apply_transfer(*memory_, transfer);
             }
         });
     } else {
         const bool sw_rast = (texture_ != nullptr) || !dump_frame_path_.empty();
         gpu_.attach(*memory_, sw_rast);
     }
+}
+
+void SdlHost::apply_window_icon() const {
+#if defined(_WIN32) && defined(P2_HAS_SDL3)
+    if (window_ == nullptr) return;
+    if (HWND hwnd = static_cast<HWND>(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
+        const HINSTANCE hinst = GetModuleHandleW(nullptr);
+        if (HICON big_ico = LoadIconW(hinst, MAKEINTRESOURCEW(1))) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_ico));
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(big_ico));
+        }
+    }
+#endif
+}
+
+void SdlHost::recreate_window_for_backend() {
+#if defined(P2_HAS_SDL3)
+    if (window_ == nullptr || headless_) return;
+    int wx = SDL_WINDOWPOS_CENTERED;
+    int wy = SDL_WINDOWPOS_CENTERED;
+    int ww = 960;
+    int wh = 544;
+    SDL_GetWindowPosition(window_, &wx, &wy);
+    SDL_GetWindowSize(window_, &ww, &wh);
+    const std::string title = base_title_ + " [30 Hz]";
+    const auto flags = SDL_WINDOW_RESIZABLE | (script_only_input_ ? SDL_WINDOW_NOT_FOCUSABLE : 0u);
+    SDL_Window *replacement = SDL_CreateWindow(title.c_str(), std::max(ww, 320), std::max(wh, 240), flags);
+    if (replacement == nullptr) {
+        std::cerr << "[sdl] Could not recreate renderer window: " << SDL_GetError() << '\n';
+        return;
+    }
+    SDL_DestroyWindow(window_);
+    window_ = replacement;
+    if (settings_.fullscreen) SDL_SetWindowFullscreen(window_, true);
+    else SDL_SetWindowPosition(window_, wx, wy);
+    apply_window_icon();
+#endif
 }
 
 void SdlHost::ensure_active_gpu_backend() {
@@ -546,16 +588,28 @@ void SdlHost::ensure_active_gpu_backend() {
         fsr_tex_h_ = 0;
     };
 
-    if (target_backend == 2) {
-        if (vulkan_gpu_.active()) {
-            vulkan_gpu_.update_settings(hw_cfg);
-            active_backend_ = 2;
+    const bool switching_live = backend_initialized_ && (active_backend_ != target_backend);
+    if (switching_live) {
+        if (d3d11_gpu_.active()) d3d11_gpu_.shutdown();
+        if (sdl_gpu_.active()) sdl_gpu_.shutdown();
+        teardown_sw();
+        // Give each swapchain a fresh native window when changing drivers.
+        recreate_window_for_backend();
+        if (window_ == nullptr) return;
+    }
+
+    if (target_backend >= 2) {
+        if (sdl_gpu_.active()) {
+            sdl_gpu_.update_settings(hw_cfg);
+            active_backend_ = target_backend;
         } else {
             if (d3d11_gpu_.active()) d3d11_gpu_.shutdown();
             teardown_sw();
-            if (vulkan_gpu_.initialize(window_, base_title_, hw_cfg)) {
-                active_backend_ = 2;
+            const auto driver = target_backend == 3 ? gpu::SdlGpuDriver::Direct3D12 : gpu::SdlGpuDriver::Vulkan;
+            if (sdl_gpu_.initialize(window_, base_title_, hw_cfg, driver)) {
+                active_backend_ = target_backend;
             } else {
+                recreate_window_for_backend();
                 target_backend = 1;
                 settings_.gpu_backend = 1;
             }
@@ -567,11 +621,12 @@ void SdlHost::ensure_active_gpu_backend() {
             d3d11_gpu_.update_settings(hw_cfg);
             active_backend_ = 1;
         } else {
-            if (vulkan_gpu_.active()) vulkan_gpu_.shutdown();
+            if (sdl_gpu_.active()) sdl_gpu_.shutdown();
             teardown_sw();
-            if (d3d11_gpu_.initialize(window_, base_title_, hw_cfg)) {
+            if (window_ != nullptr && d3d11_gpu_.initialize(window_, base_title_, hw_cfg)) {
                 active_backend_ = 1;
             } else {
+                recreate_window_for_backend();
                 target_backend = 0;
                 settings_.gpu_backend = 0;
             }
@@ -580,9 +635,9 @@ void SdlHost::ensure_active_gpu_backend() {
 
     if (target_backend == 0) {
         if (d3d11_gpu_.active()) d3d11_gpu_.shutdown();
-        if (vulkan_gpu_.active()) vulkan_gpu_.shutdown();
+        if (sdl_gpu_.active()) sdl_gpu_.shutdown();
         active_backend_ = 0;
-        if (renderer_ == nullptr) {
+        if (renderer_ == nullptr && window_ != nullptr) {
             renderer_ = SDL_CreateRenderer(window_, nullptr);
             if (renderer_ != nullptr) {
                 texture_ = SDL_CreateTexture(
@@ -591,7 +646,24 @@ void SdlHost::ensure_active_gpu_backend() {
         }
     }
 
+    backend_initialized_ = true;
     install_gpu_sinks();
+    if (switching_live && memory_ != nullptr && !frame_rgba_.empty()) {
+        // These pixels have already been unpacked to tightly packed native RGBA.
+        if (active_backend_ >= 2) {
+            sdl_gpu_.begin_display_frame(*memory_, 0u, kPspWidth, 3u, frame_rgba_.data());
+        } else if (active_backend_ == 1) {
+            d3d11_gpu_.begin_display_frame(*memory_, 0u, kPspWidth, 3u, frame_rgba_.data());
+        } else {
+            latched_frame_rgba_ = frame_rgba_;
+        }
+        have_prev_frame_ = false;
+        have_latched_scene_ = true;
+        last_hw_dump_frame_ = 0u;
+    }
+    if (switching_live && log_display_) {
+        std::cout << "[sdl] Live renderer: " << gpu_backend_label(active_backend_) << '\n';
+    }
 #endif
 }
 
@@ -614,7 +686,8 @@ void SdlHost::apply_window_and_graphics(bool resize_window) {
         SDL_SetTextureScaleMode(texture_, settings_.texture_filter == 0 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
     }
     if (renderer_ != nullptr) {
-        const bool want_sw_vsync = settings_.vsync && (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
+        const bool want_sw_vsync = settings_.fullscreen && settings_.vsync &&
+                                   (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
         SDL_SetRenderVSync(renderer_, want_sw_vsync ? 1 : 0);
     }
     set_master_volume(settings_.master_volume);
@@ -635,6 +708,7 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     memory_ = &memory;
     headless_ = headless;
     log_display_ = std::getenv("P2_LOG_DISPLAY") != nullptr;
+    script_only_input_ = std::getenv("P2_SCRIPT_ONLY_INPUT") != nullptr;
     settings_open_ = false;
     eat_game_input_ = false;
     have_prev_frame_ = false;
@@ -647,14 +721,27 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     black_frame_streak_ = 0u;
 
     dump_frame_path_.clear();
+    dump_frames_.clear();
     if (const char *dump_env = std::getenv("P2_DUMP_FRAME"); dump_env != nullptr && dump_env[0] != '\0') {
         dump_frame_path_ = dump_env;
+    }
+    if (const char *dump_at = std::getenv("P2_DUMP_FRAME_AT")) {
+        std::istringstream frames(dump_at);
+        for (std::string value; std::getline(frames, value, ',');) {
+            char *end = nullptr;
+            const auto frame = std::strtoull(value.c_str(), &end, 10);
+            if (frame != 0u && *end == '\0') dump_frames_.push_back(frame);
+        }
+        std::sort(dump_frames_.begin(), dump_frames_.end());
+        dump_frames_.erase(std::unique(dump_frames_.begin(), dump_frames_.end()), dump_frames_.end());
     }
     max_frames_ = 0u;
     if (const char *max_env = std::getenv("P2_MAX_FRAMES"); max_env != nullptr && max_env[0] != '\0') {
         max_frames_ = std::strtoull(max_env, nullptr, 10);
     }
     auto_inputs_.clear();
+    auto_host_keys_.clear();
+    next_auto_host_key_ = 0;
     if (const char *auto_env = std::getenv("P2_AUTO_INPUT"); auto_env != nullptr && auto_env[0] != '\0') {
         std::stringstream ss(auto_env);
         std::string item;
@@ -681,14 +768,25 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
             else if (btn == "l") mask = psp_button::kLTrigger;
             else if (btn == "r") mask = psp_button::kRTrigger;
             if (mask != 0u) auto_inputs_.push_back({s, e, mask});
+#if defined(P2_HAS_SDL3)
+            if (btn == "f1") auto_host_keys_.push_back({s, SDLK_F1});
+            else if (btn == "settings-up") auto_host_keys_.push_back({s, SDLK_UP});
+            else if (btn == "settings-down") auto_host_keys_.push_back({s, SDLK_DOWN});
+            else if (btn == "settings-left") auto_host_keys_.push_back({s, SDLK_LEFT});
+            else if (btn == "settings-right") auto_host_keys_.push_back({s, SDLK_RIGHT});
+            else if (btn == "settings-tab") auto_host_keys_.push_back({s, SDLK_TAB});
+            else if (btn == "settings-close") auto_host_keys_.push_back({s, SDLK_ESCAPE});
+#endif
         }
+        std::stable_sort(auto_host_keys_.begin(), auto_host_keys_.end(),
+            [](const auto &a, const auto &b) { return a.frame < b.frame; });
     }
     presented_frames_ = 0u;
     dumped_non_black_ = false;
     fps_frames_ = 0u;
+    fps_submitted_ = 0u;
     measured_fps_ = 0.0;
     const auto init_now = std::chrono::steady_clock::now();
-    last_present_ = init_now;
     fps_window_start_ = init_now;
     last_ui_activity_ = init_now;
     last_pump_ = init_now - std::chrono::milliseconds(10);
@@ -757,7 +855,8 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     }
 
     const auto &preset = kResolutions[static_cast<std::size_t>(settings_.resolution_index)];
-    window_ = SDL_CreateWindow((base_title_ + " [30 Hz]").c_str(), preset.w, preset.h, SDL_WINDOW_RESIZABLE);
+    const auto flags = SDL_WINDOW_RESIZABLE | (script_only_input_ ? SDL_WINDOW_NOT_FOCUSABLE : 0u);
+    window_ = SDL_CreateWindow((base_title_ + " [30 Hz]").c_str(), preset.w, preset.h, flags);
     if (window_ == nullptr) {
         std::cerr << "[sdl] SDL_CreateWindow failed (" << SDL_GetError() << "); running headless\n";
         shutdown();
@@ -766,16 +865,7 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
         input_.initialize(true);
         return false;
     }
-#if defined(_WIN32)
-    if (HWND hwnd = static_cast<HWND>(
-            SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
-        const HINSTANCE hinst = GetModuleHandleW(nullptr);
-        if (HICON big_ico = LoadIconW(hinst, MAKEINTRESOURCEW(1))) {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_ico));
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(big_ico));
-        }
-    }
-#endif
+    apply_window_icon();
 
     if (std::getenv("P2_MUTE") == nullptr) {
         SDL_AudioSpec spec{};
@@ -794,6 +884,7 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     input_.initialize(false);
     apply_window_and_graphics(false);
     apply_framerate_setting();
+    kernel().set_display_tick_callback([this]() { return this->service_display_tick(); });
 
     std::cout << "[sdl] Window " << preset.w << "x" << preset.h << " ready ("
               << gpu_backend_label(active_backend_)
@@ -805,12 +896,23 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
 }
 
 void SdlHost::shutdown() {
+    kernel().set_display_tick_callback({});
     save_config();
     discord_presence().shutdown();
     input_.shutdown();
     active_backend_ = 0;
+    backend_initialized_ = false;
+    have_latched_scene_ = false;
+    pending_gfx_apply_ = false;
+    pending_gfx_resize_ = false;
+    display_schedule_.reset();
+    have_prev_frame_ = false;
+    last_hw_dump_frame_ = 0u;
+    frame_rgba_.clear();
+    latched_frame_rgba_.clear();
+    prev_frame_rgba_.clear();
     d3d11_gpu_.shutdown();
-    vulkan_gpu_.shutdown();
+    sdl_gpu_.shutdown();
 #if defined(P2_HAS_SDL3)
     if (audio_stream_ != nullptr) {
         SDL_DestroyAudioStream(audio_stream_);
@@ -851,7 +953,7 @@ void SdlHost::adjust_menu_item(int index, int delta) {
     bool resize_win = false;
     if (menu_tab_ == 0) {
         switch (index) {
-        case 0: settings_.gpu_backend = wrap_index(settings_.gpu_backend, delta, 3); break;
+        case 0: settings_.gpu_backend = wrap_index(settings_.gpu_backend, delta, kGpuBackendCount); break;
         case 1: settings_.internal_scale = std::clamp(wrap_index(settings_.internal_scale - 1, delta, 4) + 1, 1, 4); break;
         case 2: settings_.hd_textures = !settings_.hd_textures; break;
         case 3: {
@@ -928,9 +1030,8 @@ void SdlHost::adjust_menu_item(int index, int delta) {
         }
     }
     if (changed) {
-        apply_window_and_graphics(resize_win);
-        apply_framerate_setting();
-        save_config(true);
+        pending_gfx_apply_ = true;
+        if (resize_win) pending_gfx_resize_ = true;
     }
 }
 
@@ -1106,8 +1207,21 @@ void SdlHost::pump_events(bool force) {
         }
     };
 
-    SDL_Event ev{};
-    while (SDL_PollEvent(&ev)) {
+    for (;;) {
+        SDL_Event ev{};
+        if (next_auto_host_key_ < auto_host_keys_.size() &&
+            auto_host_keys_[next_auto_host_key_].frame <= presented_frames_) {
+            ev.key.type = SDL_EVENT_KEY_DOWN;
+            ev.key.key = auto_host_keys_[next_auto_host_key_++].key;
+            ev.key.windowID = SDL_GetWindowID(window_);
+        } else if (!SDL_PollEvent(&ev)) {
+            break;
+        } else if (script_only_input_ && ev.type != SDL_EVENT_QUIT &&
+                   !(ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST)) {
+            continue;
+        }
+        if (ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST &&
+            ev.window.windowID != SDL_GetWindowID(window_)) continue;
         if (capturing_action_ >= 0) {
             int code = 0;
             const int cap_res = InputManager::try_capture_binding_event(ev, capturing_pad_, code);
@@ -1269,7 +1383,7 @@ void SdlHost::pump_events(bool force) {
         }
         if (ev.type == SDL_EVENT_WINDOW_RESIZED) {
             if (active_backend_ == 1) d3d11_gpu_.on_window_resized();
-            else if (active_backend_ == 2) vulkan_gpu_.on_window_resized();
+            else if (active_backend_ >= 2) sdl_gpu_.on_window_resized();
             update_title();
         }
         input_.handle_sdl_event(ev, window_);
@@ -1278,7 +1392,21 @@ void SdlHost::pump_events(bool force) {
         }
     }
 
+    if (pending_gfx_apply_) {
+        const bool do_resize = pending_gfx_resize_;
+        pending_gfx_apply_ = false;
+        pending_gfx_resize_ = false;
+        apply_window_and_graphics(do_resize);
+        apply_framerate_setting();
+        save_config(true);
+    }
+
     last_pad_ = input_.poll(window_);
+    if (script_only_input_) {
+        const bool quit = last_pad_.quit_requested;
+        last_pad_ = PadSnapshot{};
+        last_pad_.quit_requested = quit;
+    }
     if (last_pad_.toggle_fullscreen) {
         settings_.fullscreen = !settings_.fullscreen;
         apply_window_and_graphics(false);
@@ -1321,42 +1449,56 @@ PadSnapshot SdlHost::poll_input() {
     return snap;
 }
 
+std::string SdlHost::frame_dump_path() const {
+    if (dump_frames_.empty()) return dump_frame_path_;
+    if (!std::binary_search(dump_frames_.begin(), dump_frames_.end(), presented_frames_)) return {};
+    if (dump_frames_.size() == 1) return dump_frame_path_;
+    const std::filesystem::path path(dump_frame_path_);
+    return (path.parent_path() / (path.stem().string() + "-" + std::to_string(presented_frames_) +
+        path.extension().string())).string();
+}
+
 void SdlHost::maybe_dump_frame(std::size_t non_black_pixels) {
     if (dump_frame_path_.empty() || frame_rgba_.size() < static_cast<std::size_t>(kPspWidth) * kPspHeight) return;
+    const std::string path = frame_dump_path();
+    if (path.empty()) return;
     const bool periodic = (presented_frames_ % 30u) == 0u || (max_frames_ > 0u && presented_frames_ == max_frames_);
     const bool first_lit = !dumped_non_black_ && non_black_pixels > 0u;
-    if (!first_lit && !periodic) return;
+    if (dump_frames_.empty() && !first_lit && !periodic) return;
     if (first_lit) dumped_non_black_ = true;
-    write_ppm_rgba(dump_frame_path_, static_cast<int>(kPspWidth), static_cast<int>(kPspHeight), frame_rgba_.data());
+    write_ppm_rgba(path, static_cast<int>(kPspWidth), static_cast<int>(kPspHeight), frame_rgba_.data());
     if (first_lit || log_display_) {
-        std::cout << "[sdl] Dumped frame #" << presented_frames_ << " to " << dump_frame_path_
+        std::cout << "[sdl] Dumped frame #" << presented_frames_ << " to " << path
                   << " (non_black=" << non_black_pixels << ")\n";
     }
 }
 
 void SdlHost::maybe_dump_hw_frame() {
-    if (dump_frame_path_.empty() || active_backend_ == 0) return;
+    if (dump_frame_path_.empty() || active_backend_ == 0 || last_hw_dump_frame_ == presented_frames_) return;
+    const std::string path = frame_dump_path();
+    if (path.empty()) return;
     const bool periodic = (presented_frames_ % 30u) == 0u || (max_frames_ > 0u && presented_frames_ == max_frames_);
-    if (dumped_non_black_ && !periodic) return;
+    if (dump_frames_.empty() && dumped_non_black_ && !periodic) return;
 
     std::vector<std::uint32_t> bb;
     int bw = 0, bh = 0;
     const bool captured = (active_backend_ == 1)
         ? d3d11_gpu_.capture_backbuffer_rgba(bb, bw, bh)
-        : vulkan_gpu_.capture_backbuffer_rgba(bb, bw, bh);
+        : sdl_gpu_.capture_backbuffer_rgba(bb, bw, bh);
     if (!captured || bb.empty()) return;
+    last_hw_dump_frame_ = presented_frames_;
 
     std::size_t non_black = 0u;
     for (const std::uint32_t px : bb) {
         if ((px & 0x00FFFFFFu) != 0u) ++non_black;
     }
     const bool first_lit = !dumped_non_black_ && non_black > 0u;
-    if (!first_lit && !periodic) return;
+    if (dump_frames_.empty() && !first_lit && !periodic) return;
     if (first_lit) dumped_non_black_ = true;
-    write_ppm_rgba(dump_frame_path_, bw, bh, bb.data());
+    write_ppm_rgba(path, bw, bh, bb.data());
     if (first_lit || log_display_) {
-        std::cout << "[sdl] Dumped " << (active_backend_ == 2 ? "Vulkan" : "D3D11") << " frame #"
-                  << presented_frames_ << " (" << bw << "x" << bh << ") to " << dump_frame_path_
+        std::cout << "[sdl] Dumped " << gpu_backend_tag(active_backend_) << " frame #"
+                  << presented_frames_ << " (" << bw << "x" << bh << ") to " << path
                   << " (non_black=" << non_black << ")\n";
     }
 }
@@ -1368,9 +1510,9 @@ void SdlHost::render_overlay(int backend_kind) {
     if (backend_kind == 1) {
         out_w = d3d11_gpu_.output_width();
         out_h = d3d11_gpu_.output_height();
-    } else if (backend_kind == 2) {
-        out_w = vulkan_gpu_.output_width();
-        out_h = vulkan_gpu_.output_height();
+    } else if (backend_kind >= 2) {
+        out_w = sdl_gpu_.output_width();
+        out_h = sdl_gpu_.output_height();
     } else if (renderer_ != nullptr) {
         SDL_GetRenderOutputSize(renderer_, &out_w, &out_h);
     } else {
@@ -1385,7 +1527,7 @@ void SdlHost::render_overlay(int backend_kind) {
 
     const auto fill_rect = [&](float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
         if (backend_kind == 1) d3d11_gpu_.fill_rect(x, y, w, h, r, g, b, a);
-        else if (backend_kind == 2) vulkan_gpu_.fill_rect(x, y, w, h, r, g, b, a);
+        else if (backend_kind >= 2) sdl_gpu_.fill_rect(x, y, w, h, r, g, b, a);
         else {
             const SDL_FRect rc{x, y, w, h};
             SDL_SetRenderDrawColor(renderer_, r, g, b, a);
@@ -1394,7 +1536,7 @@ void SdlHost::render_overlay(int backend_kind) {
     };
     const auto stroke_rect = [&](float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
         if (backend_kind == 1) d3d11_gpu_.stroke_rect(x, y, w, h, r, g, b, a);
-        else if (backend_kind == 2) vulkan_gpu_.stroke_rect(x, y, w, h, r, g, b, a);
+        else if (backend_kind >= 2) sdl_gpu_.stroke_rect(x, y, w, h, r, g, b, a);
         else {
             const SDL_FRect rc{x, y, w, h};
             SDL_SetRenderDrawColor(renderer_, r, g, b, a);
@@ -1403,7 +1545,7 @@ void SdlHost::render_overlay(int backend_kind) {
     };
     const auto draw_text = [&](float x, float y, const char *txt, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
         if (backend_kind == 1) d3d11_gpu_.draw_text(x, y, txt, r, g, b, a);
-        else if (backend_kind == 2) vulkan_gpu_.draw_text(x, y, txt, r, g, b, a);
+        else if (backend_kind >= 2) sdl_gpu_.draw_text(x, y, txt, r, g, b, a);
         else {
             SDL_SetRenderDrawColor(renderer_, r, g, b, a);
             SDL_RenderDebugText(renderer_, x, y, txt);
@@ -1411,7 +1553,7 @@ void SdlHost::render_overlay(int backend_kind) {
     };
 
     if (backend_kind == 1) d3d11_gpu_.begin_overlay(ui_scale_, ui_logical_w_, ui_logical_h_);
-    else if (backend_kind == 2) vulkan_gpu_.begin_overlay(ui_scale_, ui_logical_w_, ui_logical_h_);
+    else if (backend_kind >= 2) sdl_gpu_.begin_overlay(ui_scale_, ui_logical_w_, ui_logical_h_);
     else {
         SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
         SDL_SetRenderScale(renderer_, ui_scale_, ui_scale_);
@@ -1426,7 +1568,7 @@ void SdlHost::render_overlay(int backend_kind) {
             char hud_txt[128];
             if (active_backend_ > 0) {
                 std::snprintf(hud_txt, sizeof(hud_txt), "%.1f FPS | %s %dx%s%s",
-                    measured_fps_, active_backend_ == 2 ? "VK" : "D3D11",
+                    measured_fps_, gpu_backend_tag(active_backend_),
                     settings_.internal_scale,
                     settings_.xbrz_scale >= 2 ? " | 2D-FX" : "",
                     settings_.shader_preset > 0 ? " | Shd" : "");
@@ -1483,7 +1625,7 @@ void SdlHost::render_overlay(int backend_kind) {
         }
 
         if (backend_kind == 1) d3d11_gpu_.flush_overlay();
-        else if (backend_kind == 2) vulkan_gpu_.flush_overlay();
+        else if (backend_kind >= 2) sdl_gpu_.flush_overlay();
         else SDL_SetRenderScale(renderer_, 1.0f, 1.0f);
         return;
     }
@@ -1537,7 +1679,7 @@ void SdlHost::render_overlay(int backend_kind) {
                 case 0: std::snprintf(val_buf, sizeof(val_buf), "< %s >", gpu_backend_label(settings_.gpu_backend)); break;
                 case 1: std::snprintf(val_buf, sizeof(val_buf), "< %s >", internal_res_label(settings_.internal_scale)); break;
                 case 2: {
-                    const std::size_t cnt = active_backend_ == 2 ? vulkan_gpu_.hd_texture_count() : d3d11_gpu_.hd_texture_count();
+                    const std::size_t cnt = active_backend_ >= 2 ? sdl_gpu_.hd_texture_count() : d3d11_gpu_.hd_texture_count();
                     if (!settings_.hd_textures) {
                         std::snprintf(val_buf, sizeof(val_buf), "< Off >");
                     } else if (cnt > 0u) {
@@ -1633,16 +1775,17 @@ void SdlHost::render_overlay(int backend_kind) {
         170, 185, 210, 255);
 
     if (backend_kind == 1) d3d11_gpu_.flush_overlay();
-    else if (backend_kind == 2) vulkan_gpu_.flush_overlay();
+    else if (backend_kind >= 2) sdl_gpu_.flush_overlay();
     else SDL_SetRenderScale(renderer_, 1.0f, 1.0f);
 #endif
 }
 
-void SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
+bool SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
 #if !defined(P2_HAS_SDL3)
     (void)src_rgba;
+    return false;
 #else
-    if (renderer_ == nullptr || texture_ == nullptr || src_rgba == nullptr) return;
+    if (renderer_ == nullptr || texture_ == nullptr || src_rgba == nullptr) return false;
 
     int out_w = 960;
     int out_h = 544;
@@ -1725,57 +1868,78 @@ void SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
     SDL_RenderClear(renderer_);
     SDL_RenderTexture(renderer_, present_tex, src_ptr, &dst);
     render_overlay(0);
-    SDL_RenderPresent(renderer_);
+    return SDL_RenderPresent(renderer_);
 #endif
 }
 
-void SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync) {
-    if (active_backend_ == 2) {
-        vulkan_gpu_.render_scene_pass(interp_t, frame_gen_mode);
+bool SdlHost::render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync) {
+    if (active_backend_ >= 2) {
+        sdl_gpu_.render_scene_pass(interp_t, frame_gen_mode);
         render_overlay(2);
-        if (interp_t >= 0.999f) maybe_dump_hw_frame();
-        vulkan_gpu_.present(allow_vsync);
-    } else {
-        d3d11_gpu_.render_scene_pass(interp_t, frame_gen_mode);
-        render_overlay(1);
-        if (interp_t >= 0.999f) maybe_dump_hw_frame();
-        d3d11_gpu_.present(allow_vsync);
+        maybe_dump_hw_frame();
+        return sdl_gpu_.present(allow_vsync);
     }
+    d3d11_gpu_.render_scene_pass(interp_t, frame_gen_mode);
+    render_overlay(1);
+    maybe_dump_hw_frame();
+    return d3d11_gpu_.present(allow_vsync);
 }
 
-void SdlHost::pace_subframe(std::chrono::steady_clock::time_point deadline, bool limit_fps) {
-#if !defined(P2_HAS_SDL3)
-    (void)deadline; (void)limit_fps;
-#else
-    using Clock = std::chrono::steady_clock;
-    if (limit_fps) {
-        const auto now = Clock::now();
-        if (now < deadline) {
-            sleep_until_precise(deadline);
-            last_present_ = deadline;
-        } else if ((now - deadline) < std::chrono::milliseconds(16)) {
-            last_present_ = deadline;
-        } else {
-            last_present_ = now;
-        }
-    } else {
-        last_present_ = Clock::now();
-    }
-
+void SdlHost::record_display_frame(bool submitted) {
     ++fps_frames_;
-    const auto now = Clock::now();
+    if (submitted) ++fps_submitted_;
+    const auto now = DisplaySchedule::Clock::now();
     const double elapsed_s = std::chrono::duration<double>(now - fps_window_start_).count();
     if (elapsed_s >= 0.5) {
-        measured_fps_ = static_cast<double>(fps_frames_) / elapsed_s;
+        const auto display_frames = fps_frames_;
+        const auto submitted_frames = fps_submitted_;
+        measured_fps_ = static_cast<double>(display_frames) / elapsed_s;
         fps_frames_ = 0u;
+        fps_submitted_ = 0u;
         fps_window_start_ = now;
         update_title();
         if (log_display_) {
             std::cout << "[sdl] fps=" << measured_fps_ << " lock_30hz=" << lock_30hz_
-                      << " frames=" << presented_frames_ << "\n";
+                      << " frames=" << presented_frames_ << " displayed=" << display_frames
+                      << " submitted=" << submitted_frames << " seconds=" << elapsed_s
+                      << " backend=" << active_backend_ << " frame_gen=" << settings_.frame_gen << '\n';
         }
     }
-#endif
+}
+
+void SdlHost::emit_display_frame(float interpolation, bool allow_vsync) {
+    if (active_backend_ != 0) {
+        record_display_frame(render_and_present_hw(interpolation, settings_.frame_gen, allow_vsync));
+    } else {
+        if (renderer_ == nullptr || texture_ == nullptr || latched_frame_rgba_.empty()) return;
+        const auto *pixels = latched_frame_rgba_.data();
+        if (have_prev_frame_ && interpolation < 0.999f) {
+            if (settings_.frame_gen == 1) {
+                interpolator_.synthesize(prev_frame_rgba_.data(), pixels, static_cast<int>(kPspWidth),
+                    static_cast<int>(kPspHeight), interpolation, interp_rgba_);
+                pixels = interp_rgba_.data();
+            } else if (settings_.frame_gen == 2) {
+                blend_frames_rgba(prev_frame_rgba_.data(), pixels, latched_frame_rgba_.size(), interpolation, interp_rgba_);
+                pixels = interp_rgba_.data();
+            }
+        }
+        record_display_frame(render_and_present_pixels(pixels));
+    }
+}
+
+std::optional<DisplaySchedule::Time> SdlHost::service_display_tick() {
+    if (!active() || !have_latched_scene_ || !lock_30hz_ || settings_.sim_speed_mode != 0) return std::nullopt;
+    const auto due = display_schedule_.next();
+    if (!due || *due > DisplaySchedule::Clock::now()) return due;
+
+    pump_events();
+    if (last_pad_.quit_requested || !lock_30hz_ || settings_.sim_speed_mode != 0) return std::nullopt;
+    const auto period = DisplaySchedule::Period{static_cast<std::int64_t>(1'000'000.0 / target_hz_)};
+    if (const auto slot = display_schedule_.take_due(DisplaySchedule::Clock::now(), period)) {
+        constexpr auto guest_period = DisplaySchedule::Period{33'333};
+        emit_display_frame(display_schedule_.interpolation(*slot, period, guest_period), settings_.vsync);
+    }
+    return display_schedule_.next();
 }
 
 void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr, std::uint32_t stride,
@@ -1836,77 +2000,29 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
 #else
     if (!hw_active && (renderer_ == nullptr || texture_ == nullptr)) return;
 
-    if (active_backend_ == 2) {
-        vulkan_gpu_.begin_display_frame(memory, fb_addr, stride, format, frame_rgba_.data());
+    if (active_backend_ >= 2) {
+        sdl_gpu_.begin_display_frame(memory, fb_addr, stride, format, frame_rgba_.data());
     } else if (active_backend_ == 1) {
         d3d11_gpu_.begin_display_frame(memory, fb_addr, stride, format, frame_rgba_.data());
     }
 
-    const bool unlock_all = (settings_.sim_speed_mode == 1) || !lock_30hz_;
-    int subframes = 1;
-    double sub_hz = target_hz_;
-    if (settings_.sim_speed_mode == 0 && lock_30hz_) {
-        if (settings_.framerate_mode == 1) { subframes = 2; sub_hz = 60.0; }
-        else if (settings_.framerate_mode == 2) { subframes = 4; sub_hz = 120.0; }
-        else { subframes = 1; sub_hz = 30.0; }
-    }
-
-    const auto sub_period = std::chrono::microseconds(static_cast<std::int64_t>(1'000'000.0 / sub_hz));
-    const auto base_time = last_present_;
-    if (!hw_active && subframes > 1 && have_prev_frame_ && settings_.frame_gen == 1) {
-        interpolator_.prepare_motion(prev_frame_rgba_.data(), frame_rgba_.data(),
-            static_cast<int>(kPspWidth), static_cast<int>(kPspHeight));
-    }
-
-    const bool hw_blocking_vsync = (active_backend_ == 1)
-        ? settings_.vsync
-        : (active_backend_ == 2 ? vulkan_gpu_.uses_blocking_vsync() : false);
-    for (int s = 0; s < subframes - 1; ++s) {
-        const auto sub_deadline = base_time + sub_period * (s + 1);
-        pump_events(true);
-        const float t = static_cast<float>(s + 1) / static_cast<float>(subframes);
-        const bool d3d_fg_split_vsync = hw_active && (active_backend_ == 1) && hw_blocking_vsync &&
-                                        (subframes == 2) && !unlock_all;
-        if (d3d_fg_split_vsync) {
-            // Pace subframe 0 just ahead of the mid-interval VBlank and present with sync=0 so
-            // D3D11 never misses VBlank #2 and falls back to 47.5 FPS; final subframe locks on Present(1).
-            sleep_until_precise(sub_deadline - std::chrono::milliseconds(1));
+    if (!hw_active) {
+        prev_frame_rgba_.swap(latched_frame_rgba_);
+        latched_frame_rgba_ = frame_rgba_;
+        have_prev_frame_ = prev_frame_rgba_.size() == latched_frame_rgba_.size();
+        if (have_prev_frame_ && target_hz_ > 30.0 && settings_.frame_gen == 1 &&
+            lock_30hz_ && settings_.sim_speed_mode == 0) {
+            interpolator_.prepare_motion(prev_frame_rgba_.data(), latched_frame_rgba_.data(),
+                static_cast<int>(kPspWidth), static_cast<int>(kPspHeight));
         }
-        const bool sub_vsync = !unlock_all && !d3d_fg_split_vsync && settings_.vsync;
-        if (hw_active) {
-            render_and_present_hw(t, settings_.frame_gen, sub_vsync);
-        } else {
-            const std::uint32_t *sub_src = frame_rgba_.data();
-            if (have_prev_frame_ && settings_.frame_gen == 1) {
-                interpolator_.synthesize(prev_frame_rgba_.data(), frame_rgba_.data(),
-                    static_cast<int>(kPspWidth), static_cast<int>(kPspHeight), t, interp_rgba_);
-                sub_src = interp_rgba_.data();
-            } else if (have_prev_frame_ && settings_.frame_gen == 2) {
-                blend_frames_rgba(prev_frame_rgba_.data(), frame_rgba_.data(), frame_rgba_.size(), t, interp_rgba_);
-                sub_src = interp_rgba_.data();
-            }
-            render_and_present_pixels(sub_src);
-        }
-        pace_subframe(sub_deadline, !unlock_all && !d3d_fg_split_vsync && (!hw_active || !hw_blocking_vsync));
     }
-
-    const auto final_deadline = base_time + sub_period * subframes;
-    const bool final_hw_vsync = !unlock_all && settings_.vsync;
-    if (hw_active && hw_blocking_vsync && !unlock_all && subframes == 1) {
-        // In 30 Hz VSync mode on a 60 Hz+ display, wait cleanly past the first VBlank (~18ms)
-        // before Present(1) so VSync locks on the 2nd VBlank (33.33ms = 30.0 FPS) without slipping to ~24 FPS.
-        sleep_until_precise(base_time + std::chrono::milliseconds(18));
-    }
-    if (hw_active) {
-        render_and_present_hw(1.0f, 0, final_hw_vsync);
+    have_latched_scene_ = true;
+    if (lock_30hz_ && settings_.sim_speed_mode == 0) {
+        display_schedule_.latch(DisplaySchedule::Clock::now());
+        (void)service_display_tick();
     } else {
-        render_and_present_pixels(frame_rgba_.data());
-        prev_frame_rgba_ = frame_rgba_;
-        have_prev_frame_ = true;
+        emit_display_frame(1.0f, false);
     }
-    const bool sw_or_non_vsync_pacer = !unlock_all &&
-        (!hw_active || !hw_blocking_vsync);
-    pace_subframe(final_deadline, sw_or_non_vsync_pacer);
 #endif
 }
 
@@ -1920,7 +2036,7 @@ void SdlHost::update_title() {
     const char *sim_tag = settings_.sim_speed_mode == 0 ? "1.0x Sim" : "Fast Sim";
     std::string gfx_tag;
     if (active_backend_ > 0) {
-        gfx_tag = std::string(active_backend_ == 2 ? "Vulkan " : "D3D11 ") + std::to_string(settings_.internal_scale) + "x";
+        gfx_tag = std::string(gpu_backend_tag(active_backend_)) + " " + std::to_string(settings_.internal_scale) + "x";
         if (settings_.xbrz_scale >= 2) gfx_tag += " + 2D";
     } else {
         gfx_tag = settings_.texture_filter >= 2 ? "SW + FSR1" : "SW";

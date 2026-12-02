@@ -487,26 +487,32 @@ bool Kernel::pace_to_real_time() {
     const std::int64_t real_us = std::chrono::duration_cast<std::chrono::microseconds>(now - pacing_real_base_).count();
     const std::int64_t virtual_us = static_cast<std::int64_t>(now_us_ - pacing_virtual_base_);
     const std::int64_t ahead_us = virtual_us - real_us;
-    constexpr std::int64_t kMinSleepUs = 20000;
+    constexpr std::int64_t kMinSleepUs = 500;
     constexpr std::int64_t kMaxSleepUs = 100000;
     constexpr std::int64_t kMaxLagUs = 150000;
     if (ahead_us >= kMinSleepUs) {
-        // Leave ~8ms slack when trimming virtual lead so DWM VSync Present(1) stays phase-locked at 60.0 FPS.
-        const std::int64_t sleep_us = std::min(ahead_us - 8000, kMaxSleepUs);
-        const Clock::time_point wake = now + std::chrono::microseconds(sleep_us);
+        const Clock::time_point wake = now + std::chrono::microseconds(std::min(ahead_us, kMaxSleepUs));
         for (;;) {
-            const auto cur = Clock::now();
-            if (cur >= wake) break;
-            const auto rem = wake - cur;
-            if (rem > std::chrono::milliseconds(2)) {
-                std::this_thread::sleep_for(rem - std::chrono::microseconds(1800));
-            } else {
-                std::this_thread::yield();
+            std::optional<Clock::time_point> disp_next;
+            if (display_tick_cb_) disp_next = display_tick_cb_();
+            const auto cur_after = Clock::now();
+            if (cur_after >= wake) break;
+            const Clock::time_point target = (disp_next && *disp_next < wake) ? *disp_next : wake;
+            if (target > cur_after) {
+                const auto rem = target - cur_after;
+                if (rem > std::chrono::milliseconds(2)) {
+                    std::this_thread::sleep_for(rem - std::chrono::microseconds(1800));
+                } else {
+                    std::this_thread::yield();
+                }
             }
         }
-    } else if (ahead_us < -kMaxLagUs) {
-        pacing_real_base_ = now;
-        pacing_virtual_base_ = now_us_;
+    } else {
+        if (display_tick_cb_) (void)display_tick_cb_();
+        if (ahead_us < -kMaxLagUs) {
+            pacing_real_base_ = now;
+            pacing_virtual_base_ = now_us_;
+        }
     }
     return true;
 }
