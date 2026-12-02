@@ -146,6 +146,27 @@ target_link_libraries(psp_recomp PRIVATE psprecomp_core)
 add_executable(dump_function tools/dump_function.cpp)
 target_link_libraries(dump_function PRIVATE psprecomp_core)
 
+option(PSPRECOMP_BUILD_RECOMPILER_GUI "Build Persona 2 Windows GUI Recompiler & Launcher" ON)
+if(WIN32 AND PSPRECOMP_BUILD_RECOMPILER_GUI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/profiles/p2_common/tools/p2_recompiler_gui.cpp")
+    add_executable(Persona2Recompiler WIN32
+        profiles/p2_common/tools/p2_recompiler_gui.cpp
+        profiles/p2_common/host/p2_iso.cpp)
+    target_include_directories(Persona2Recompiler PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/profiles/p2_common/host)
+    target_link_libraries(Persona2Recompiler PRIVATE
+        psprecomp_core
+        comctl32 comdlg32 shell32 dwmapi uxtheme gdi32 user32 advapi32 ole32)
+    if(MSVC)
+        target_link_options(Persona2Recompiler PRIVATE /ENTRY:wWinMainCRTStartup)
+    else()
+        # Statically bundle libstdc++/libgcc/winpthread so Persona2Recompiler.exe runs with zero external DLLs.
+        target_link_options(Persona2Recompiler PRIVATE -municode -mwindows -static -static-libgcc -static-libstdc++)
+    endif()
+    set_target_properties(Persona2Recompiler PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
 function(psprecomp_enable_host_avx target)
     # /arch:AVX appears after the directory-wide /arch:AVX2 option in MSVC's
     # command line and therefore silently downgrades the whole target. AVX2
