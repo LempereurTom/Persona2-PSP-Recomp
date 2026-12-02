@@ -109,6 +109,7 @@ struct VkGeConstants {
 struct VkPostConstants {
     float src_info[4]{};
     float out_info[4]{};
+    float fsr_info[4]{};
 };
 
 struct CachedVkTexture {
@@ -266,8 +267,28 @@ struct VulkanGpuBackend::Impl {
     std::uint32_t ge_xfer_bytes{};
     SDL_GPUTransferBuffer *tex_xfer{};
     std::uint32_t tex_xfer_bytes{};
+    SDL_GPUTransferBuffer *post_xfer{};
+    SDL_GPUTransferBuffer *ui_xfer{};
+    std::uint32_t ui_xfer_bytes{};
+    bool supports_mailbox{false};
+    bool supports_immediate{false};
+    SDL_GPUPresentMode cur_present_mode{SDL_GPU_PRESENTMODE_VSYNC};
+
+    [[nodiscard]] SDL_GPUPresentMode pick_present_mode(bool allow_vsync, bool want_vsync) const noexcept {
+        const bool is_fullscreen = (window != nullptr) && ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0);
+        if (allow_vsync && want_vsync) {
+            if (supports_mailbox) return SDL_GPU_PRESENTMODE_MAILBOX;
+            if (!is_fullscreen && supports_immediate) return SDL_GPU_PRESENTMODE_IMMEDIATE;
+            return SDL_GPU_PRESENTMODE_VSYNC;
+        }
+        if (supports_immediate) return SDL_GPU_PRESENTMODE_IMMEDIATE;
+        if (supports_mailbox) return SDL_GPU_PRESENTMODE_MAILBOX;
+        return SDL_GPU_PRESENTMODE_VSYNC;
+    }
 
     std::unordered_map<std::uint64_t, CachedVkTexture> textures;
+    std::unordered_map<std::uint32_t, CachedVkTexture> dynamic_textures;
+    std::unordered_map<std::uint32_t, std::pair<std::uint64_t, int>> tex_churn;
     std::unordered_map<std::uint32_t, VkRenderTarget> targets;
     std::vector<VkGeVertex> queued_verts;
     std::vector<QueuedGeDraw> queued_draws;
@@ -283,6 +304,43 @@ struct VulkanGpuBackend::Impl {
     float ui_logical_h{278.0f};
     std::uint64_t draw_serial{};
 
+    bool update_rgba_texture(SDL_GPUTexture *tex, const void *rgba, int w, int h) {
+        if (tex == nullptr || rgba == nullptr || w <= 0 || h <= 0) return false;
+        const std::uint32_t byte_len = static_cast<std::uint32_t>(w) * static_cast<std::uint32_t>(h) * 4u;
+        if (tex_xfer == nullptr || tex_xfer_bytes < byte_len) {
+            if (tex_xfer != nullptr) SDL_ReleaseGPUTransferBuffer(dev, tex_xfer);
+            SDL_GPUTransferBufferCreateInfo tb{};
+            tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            tb.size = std::max(byte_len, 4u * 1024u * 1024u);
+            tex_xfer = SDL_CreateGPUTransferBuffer(dev, &tb);
+            tex_xfer_bytes = tb.size;
+        }
+        if (tex_xfer == nullptr) return false;
+        if (void *dst = SDL_MapGPUTransferBuffer(dev, tex_xfer, true)) {
+            std::memcpy(dst, rgba, byte_len);
+            SDL_UnmapGPUTransferBuffer(dev, tex_xfer);
+            SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(dev);
+            if (cb != nullptr) {
+                SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
+                SDL_GPUTextureTransferInfo src{};
+                src.transfer_buffer = tex_xfer;
+                src.offset = 0u;
+                src.pixels_per_row = static_cast<Uint32>(w);
+                src.rows_per_layer = static_cast<Uint32>(h);
+                SDL_GPUTextureRegion dst_reg{};
+                dst_reg.texture = tex;
+                dst_reg.w = static_cast<Uint32>(w);
+                dst_reg.h = static_cast<Uint32>(h);
+                dst_reg.d = 1u;
+                SDL_UploadToGPUTexture(cp, &src, &dst_reg, true);
+                SDL_EndGPUCopyPass(cp);
+                SDL_SubmitGPUCommandBuffer(cb);
+                return true;
+            }
+        }
+        return false;
+    }
+
     SDL_GPUTexture *upload_rgba_texture(const void *rgba, int w, int h, bool target_cap = false) {
         if (rgba == nullptr || w <= 0 || h <= 0) return nullptr;
         SDL_GPUTextureCreateInfo tci{};
@@ -296,40 +354,7 @@ struct VulkanGpuBackend::Impl {
         tci.sample_count = SDL_GPU_SAMPLECOUNT_1;
         SDL_GPUTexture *tex = SDL_CreateGPUTexture(dev, &tci);
         if (tex == nullptr) return nullptr;
-
-        const std::uint32_t byte_len = static_cast<std::uint32_t>(w) * static_cast<std::uint32_t>(h) * 4u;
-        if (tex_xfer == nullptr || tex_xfer_bytes < byte_len) {
-            if (tex_xfer != nullptr) SDL_ReleaseGPUTransferBuffer(dev, tex_xfer);
-            SDL_GPUTransferBufferCreateInfo tb{};
-            tb.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            tb.size = std::max(byte_len, 4u * 1024u * 1024u);
-            tex_xfer = SDL_CreateGPUTransferBuffer(dev, &tb);
-            tex_xfer_bytes = tb.size;
-        }
-        if (tex_xfer != nullptr) {
-            if (void *dst = SDL_MapGPUTransferBuffer(dev, tex_xfer, true)) {
-                std::memcpy(dst, rgba, byte_len);
-                SDL_UnmapGPUTransferBuffer(dev, tex_xfer);
-
-                SDL_GPUCommandBuffer *cb = SDL_AcquireGPUCommandBuffer(dev);
-                if (cb != nullptr) {
-                    SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cb);
-                    SDL_GPUTextureTransferInfo src{};
-                    src.transfer_buffer = tex_xfer;
-                    src.offset = 0u;
-                    src.pixels_per_row = static_cast<Uint32>(w);
-                    src.rows_per_layer = static_cast<Uint32>(h);
-                    SDL_GPUTextureRegion dst_reg{};
-                    dst_reg.texture = tex;
-                    dst_reg.w = static_cast<Uint32>(w);
-                    dst_reg.h = static_cast<Uint32>(h);
-                    dst_reg.d = 1u;
-                    SDL_UploadToGPUTexture(cp, &src, &dst_reg, false);
-                    SDL_EndGPUCopyPass(cp);
-                    SDL_SubmitGPUCommandBuffer(cb);
-                }
-            }
-        }
+        (void)update_rgba_texture(tex, rgba, w, h);
         return tex;
     }
 
@@ -438,16 +463,24 @@ struct VulkanGpuBackend::Impl {
         const std::uint64_t base_key = texture_key(memory, tex);
 
         thread_local std::vector<std::uint32_t> raw_rgba;
+        const std::uint32_t norm_addr = tex.address & 0x1FFFFFFFu;
+        auto &churn_entry = tex_churn[norm_addr];
+        if (churn_entry.first != base_key) {
+            churn_entry.first = base_key;
+            if (churn_entry.second < 10) ++churn_entry.second;
+        }
+        const bool is_video_or_dynamic = (churn_entry.second >= 2) ||
+            (tex.width >= 480u && tex.height >= 240u && tex.format == TextureFormat::Rgba8888);
+
         HdTextureImage hd_img{};
         std::uint64_t pack_id = 0u;
         bool has_hd = false;
-        if (cfg.hd_textures && pack.has_entries()) {
+        if (!is_video_or_dynamic && cfg.hd_textures && pack.has_entries()) {
             has_hd = pack.lookup_or_queue(memory, tex, nullptr, hd_img, pack_id);
         }
 
-        const std::uint32_t norm_addr = tex.address & 0x1FFFFFFFu;
         const bool is_render_target = (targets.find(norm_addr) != targets.end());
-        const bool eligible_2d = !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
+        const bool eligible_2d = !is_video_or_dynamic && !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
         const int active_xbrz = (cfg.xbrz_scale >= 2 && eligible_2d) ? cfg.xbrz_scale : 0;
         const bool active_hd_detail = (cfg.hd_textures && active_xbrz == 0 && eligible_2d);
         const std::uint64_t cache_key = base_key ^ (static_cast<std::uint64_t>(active_xbrz) << 58u) ^
@@ -455,6 +488,33 @@ struct VulkanGpuBackend::Impl {
                                         (static_cast<std::uint64_t>(cfg.prompt_style) << 54u) ^
                                         (pack_id * 0x9E3779B97F4A7C15ull);
         ++draw_serial;
+
+        if (is_video_or_dynamic) {
+            auto dit = dynamic_textures.find(norm_addr);
+            if (dit != dynamic_textures.end() && dit->second.pack_id == base_key &&
+                dit->second.orig_w == tex.width && dit->second.orig_h == tex.height) {
+                dit->second.last_used = draw_serial;
+                return &dit->second;
+            }
+            if (!decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
+            if (dit != dynamic_textures.end() && dit->second.tex != nullptr &&
+                dit->second.gpu_w == static_cast<int>(tex.width) && dit->second.gpu_h == static_cast<int>(tex.height)) {
+                if (update_rgba_texture(dit->second.tex, raw_rgba.data(), tex.width, tex.height)) {
+                    dit->second.pack_id = base_key;
+                    dit->second.last_used = draw_serial;
+                    return &dit->second;
+                }
+            }
+            if (dit != dynamic_textures.end()) {
+                if (dit->second.tex != nullptr) SDL_ReleaseGPUTexture(dev, dit->second.tex);
+                dynamic_textures.erase(dit);
+            }
+            SDL_GPUTexture *dyn_t = upload_rgba_texture(raw_rgba.data(), tex.width, tex.height);
+            if (dyn_t == nullptr) return nullptr;
+            CachedVkTexture entry{dyn_t, tex.width, tex.height, tex.width, tex.height, base_key, draw_serial};
+            return &dynamic_textures.emplace(norm_addr, entry).first->second;
+        }
+
         if (auto it = textures.find(cache_key); it != textures.end()) {
             it->second.last_used = draw_serial;
             return &it->second;
@@ -506,6 +566,12 @@ struct VulkanGpuBackend::Impl {
             if (t.tex != nullptr) SDL_ReleaseGPUTexture(dev, t.tex);
         }
         textures.clear();
+        for (auto &[a, t] : dynamic_textures) {
+            (void)a;
+            if (t.tex != nullptr) SDL_ReleaseGPUTexture(dev, t.tex);
+        }
+        dynamic_textures.clear();
+        tex_churn.clear();
     }
 
     void flush_queued_ge_draws() {
@@ -763,6 +829,13 @@ bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_ti
 
     SDL_GPUBufferCreateInfo pbi{SDL_GPU_BUFFERUSAGE_VERTEX, sizeof(VkPostVertex) * 6u, 0};
     impl_->post_vb = SDL_CreateGPUBuffer(dev, &pbi);
+    SDL_GPUTransferBufferCreateInfo pti{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, sizeof(VkPostVertex) * 6u, 0};
+    impl_->post_xfer = SDL_CreateGPUTransferBuffer(dev, &pti);
+
+    impl_->supports_mailbox = SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX);
+    impl_->supports_immediate = SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_IMMEDIATE);
+    impl_->cur_present_mode = impl_->pick_present_mode(true, settings_.vsync);
+    SDL_SetGPUSwapchainParameters(dev, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, impl_->cur_present_mode);
 
     tex_pack_.initialize(game_title);
     tex_pack_.set_enabled(settings_.hd_textures);
@@ -812,6 +885,8 @@ void VulkanGpuBackend::shutdown() {
     if (impl_->ui_vb != nullptr) { SDL_ReleaseGPUBuffer(impl_->dev, impl_->ui_vb); impl_->ui_vb = nullptr; }
     if (impl_->ge_xfer != nullptr) { SDL_ReleaseGPUTransferBuffer(impl_->dev, impl_->ge_xfer); impl_->ge_xfer = nullptr; }
     if (impl_->tex_xfer != nullptr) { SDL_ReleaseGPUTransferBuffer(impl_->dev, impl_->tex_xfer); impl_->tex_xfer = nullptr; }
+    if (impl_->post_xfer != nullptr) { SDL_ReleaseGPUTransferBuffer(impl_->dev, impl_->post_xfer); impl_->post_xfer = nullptr; }
+    if (impl_->ui_xfer != nullptr) { SDL_ReleaseGPUTransferBuffer(impl_->dev, impl_->ui_xfer); impl_->ui_xfer = nullptr; }
     if (impl_->window != nullptr) {
         SDL_ReleaseWindowFromGPUDevice(impl_->dev, impl_->window);
         impl_->window = nullptr;
@@ -836,8 +911,11 @@ void VulkanGpuBackend::update_settings(const HwGpuSettings &settings) {
             impl_->destroy_textures();
         }
         if (vsync_dirty && impl_->window != nullptr) {
-            SDL_SetGPUSwapchainParameters(impl_->dev, impl_->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-                settings_.vsync ? SDL_GPU_PRESENTMODE_VSYNC : SDL_GPU_PRESENTMODE_IMMEDIATE);
+            const SDL_GPUPresentMode mode = impl_->pick_present_mode(true, settings_.vsync);
+            if (mode != impl_->cur_present_mode) {
+                impl_->cur_present_mode = mode;
+                SDL_SetGPUSwapchainParameters(impl_->dev, impl_->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+            }
         }
     }
 #else
@@ -1071,11 +1149,7 @@ void VulkanGpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory,
         impl_->active_scene_w = it->second.w;
         impl_->active_scene_h = it->second.h;
     } else if (fallback_rgba != nullptr && impl_->edram_tex != nullptr) {
-        SDL_GPUTexture *up = impl_->upload_rgba_texture(fallback_rgba, static_cast<int>(kNativeW), static_cast<int>(kNativeH));
-        if (up != nullptr) {
-            SDL_ReleaseGPUTexture(impl_->dev, impl_->edram_tex);
-            impl_->edram_tex = up;
-        }
+        (void)impl_->update_rgba_texture(impl_->edram_tex, fallback_rgba, static_cast<int>(kNativeW), static_cast<int>(kNativeH));
         impl_->active_scene_tex = impl_->edram_tex;
         impl_->active_scene_w = static_cast<int>(kNativeW);
         impl_->active_scene_h = static_cast<int>(kNativeH);
@@ -1115,12 +1189,25 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
     if (impl_->frame_cmd == nullptr) return;
 
     float dst_x = 0.0f, dst_y = 0.0f, dst_w = static_cast<float>(out_w_), dst_h = static_cast<float>(out_h_);
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
     if (settings_.scaling_mode == 1 && out_w_ >= static_cast<int>(kNativeW) && out_h_ >= static_cast<int>(kNativeH)) {
         const int s = std::max(1, std::min(out_w_ / static_cast<int>(kNativeW), out_h_ / static_cast<int>(kNativeH)));
         dst_w = static_cast<float>(static_cast<int>(kNativeW) * s);
         dst_h = static_cast<float>(static_cast<int>(kNativeH) * s);
         dst_x = (static_cast<float>(out_w_) - dst_w) * 0.5f;
         dst_y = (static_cast<float>(out_h_) - dst_h) * 0.5f;
+    } else if (settings_.scaling_mode == 3) {
+        const float target_aspect = static_cast<float>(kNativeW) / static_cast<float>(kNativeH);
+        const float win_aspect = out_h_ > 0 ? static_cast<float>(out_w_) / static_cast<float>(out_h_) : target_aspect;
+        if (win_aspect > target_aspect) {
+            const float keep_v = target_aspect / win_aspect;
+            v0 = (1.0f - keep_v) * 0.5f;
+            v1 = 1.0f - v0;
+        } else {
+            const float keep_u = win_aspect / target_aspect;
+            u0 = (1.0f - keep_u) * 0.5f;
+            u1 = 1.0f - u0;
+        }
     } else if (settings_.scaling_mode == 0) {
         const float target_aspect = static_cast<float>(kNativeW) / static_cast<float>(kNativeH);
         const float win_aspect = out_h_ > 0 ? static_cast<float>(out_w_) / static_cast<float>(out_h_) : target_aspect;
@@ -1140,21 +1227,23 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
     const float y0 = 1.0f - (dst_y / static_cast<float>(out_h_)) * 2.0f;
     const float y1 = 1.0f - ((dst_y + dst_h) / static_cast<float>(out_h_)) * 2.0f;
     const VkPostVertex quad[6] = {
-        {x0, y0, 0.0f, 0.0f}, {x1, y0, 1.0f, 0.0f}, {x0, y1, 0.0f, 1.0f},
-        {x1, y0, 1.0f, 0.0f}, {x1, y1, 1.0f, 1.0f}, {x0, y1, 0.0f, 1.0f},
+        {x0, y0, u0, v0}, {x1, y0, u1, v0}, {x0, y1, u0, v1},
+        {x1, y0, u1, v0}, {x1, y1, u1, v1}, {x0, y1, u0, v1},
     };
-    SDL_GPUTransferBufferCreateInfo tb{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, sizeof(quad), 0};
-    if (SDL_GPUTransferBuffer *xf = SDL_CreateGPUTransferBuffer(impl_->dev, &tb)) {
-        if (void *p = SDL_MapGPUTransferBuffer(impl_->dev, xf, true)) {
+    if (impl_->post_xfer == nullptr) {
+        SDL_GPUTransferBufferCreateInfo tb{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, sizeof(quad), 0};
+        impl_->post_xfer = SDL_CreateGPUTransferBuffer(impl_->dev, &tb);
+    }
+    if (impl_->post_xfer != nullptr) {
+        if (void *p = SDL_MapGPUTransferBuffer(impl_->dev, impl_->post_xfer, true)) {
             std::memcpy(p, quad, sizeof(quad));
-            SDL_UnmapGPUTransferBuffer(impl_->dev, xf);
+            SDL_UnmapGPUTransferBuffer(impl_->dev, impl_->post_xfer);
             SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(impl_->frame_cmd);
-            SDL_GPUTransferBufferLocation loc{xf, 0};
+            SDL_GPUTransferBufferLocation loc{impl_->post_xfer, 0};
             SDL_GPUBufferRegion reg{impl_->post_vb, 0, sizeof(quad)};
             SDL_UploadToGPUBuffer(cp, &loc, &reg, true);
             SDL_EndGPUCopyPass(cp);
         }
-        SDL_ReleaseGPUTransferBuffer(impl_->dev, xf);
     }
 
     SDL_GPUColorTargetInfo ci{};
@@ -1181,9 +1270,13 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
         pc.out_info[3] = (frame_gen_mode != 0 && impl_->have_prev_scene && impl_->prev_scene_w == impl_->active_scene_w &&
                           impl_->prev_scene_h == impl_->active_scene_h)
             ? std::clamp(interp_t, 0.0f, 1.0f) : 1.0f;
+        pc.fsr_info[0] = static_cast<float>(settings_.texture_filter);
+        pc.fsr_info[1] = static_cast<float>(frame_gen_mode);
+        pc.fsr_info[2] = static_cast<float>(settings_.scaling_mode);
+        pc.fsr_info[3] = (settings_.texture_filter == 3) ? 0.85f : (settings_.texture_filter == 4 ? 0.65f : 0.35f);
         SDL_PushGPUFragmentUniformData(impl_->frame_cmd, 0u, &pc, sizeof(pc));
 
-        SDL_GPUSampler *samp = (settings_.texture_filter == 0 && settings_.shader_preset == 0)
+        SDL_GPUSampler *samp = (settings_.texture_filter == 0)
             ? impl_->samp_nearest_clamp : impl_->samp_linear_clamp;
         SDL_GPUTextureSamplerBinding binds[2] = {
             {impl_->active_scene_tex, samp},
@@ -1281,18 +1374,22 @@ void VulkanGpuBackend::flush_overlay() {
             impl_->ui_vb = SDL_CreateGPUBuffer(impl_->dev, &bi);
             impl_->ui_vb_bytes = bi.size;
         }
-        SDL_GPUTransferBufferCreateInfo tb{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes, 0};
-        if (SDL_GPUTransferBuffer *xf = SDL_CreateGPUTransferBuffer(impl_->dev, &tb)) {
-            if (void *p = SDL_MapGPUTransferBuffer(impl_->dev, xf, true)) {
+        if (impl_->ui_xfer == nullptr || impl_->ui_xfer_bytes < bytes) {
+            if (impl_->ui_xfer != nullptr) SDL_ReleaseGPUTransferBuffer(impl_->dev, impl_->ui_xfer);
+            SDL_GPUTransferBufferCreateInfo tb{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, std::max(bytes, 512u * 1024u), 0};
+            impl_->ui_xfer = SDL_CreateGPUTransferBuffer(impl_->dev, &tb);
+            impl_->ui_xfer_bytes = tb.size;
+        }
+        if (impl_->ui_xfer != nullptr) {
+            if (void *p = SDL_MapGPUTransferBuffer(impl_->dev, impl_->ui_xfer, true)) {
                 std::memcpy(p, impl_->ui_verts.data(), bytes);
-                SDL_UnmapGPUTransferBuffer(impl_->dev, xf);
+                SDL_UnmapGPUTransferBuffer(impl_->dev, impl_->ui_xfer);
                 SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(impl_->frame_cmd);
-                SDL_GPUTransferBufferLocation loc{xf, 0};
+                SDL_GPUTransferBufferLocation loc{impl_->ui_xfer, 0};
                 SDL_GPUBufferRegion reg{impl_->ui_vb, 0, bytes};
                 SDL_UploadToGPUBuffer(cp, &loc, &reg, true);
                 SDL_EndGPUCopyPass(cp);
             }
-            SDL_ReleaseGPUTransferBuffer(impl_->dev, xf);
         }
 
         SDL_GPUColorTargetInfo ci{};
@@ -1316,10 +1413,24 @@ void VulkanGpuBackend::flush_overlay() {
 #endif
 }
 
-void VulkanGpuBackend::present(bool allow_vsync) {
-    (void)allow_vsync;
+bool VulkanGpuBackend::uses_blocking_vsync() const noexcept {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
+    return active() && (impl_->cur_present_mode == SDL_GPU_PRESENTMODE_VSYNC);
+#else
+    return false;
+#endif
+}
+
+void VulkanGpuBackend::present(bool allow_vsync) {
+#if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
+    (void)allow_vsync;
+#else
     if (!active() || impl_->frame_cmd == nullptr) return;
+    const SDL_GPUPresentMode mode = impl_->pick_present_mode(allow_vsync, settings_.vsync);
+    if (mode != impl_->cur_present_mode && impl_->window != nullptr) {
+        impl_->cur_present_mode = mode;
+        SDL_SetGPUSwapchainParameters(impl_->dev, impl_->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+    }
     SDL_GPUTexture *swap_tex = nullptr;
     Uint32 sw = 0, sh = 0;
     if (SDL_WaitAndAcquireGPUSwapchainTexture(impl_->frame_cmd, impl_->window, &swap_tex, &sw, &sh) &&
@@ -1332,7 +1443,7 @@ void VulkanGpuBackend::present(bool allow_vsync) {
         bi.destination.w = sw;
         bi.destination.h = sh;
         bi.load_op = SDL_GPU_LOADOP_DONT_CARE;
-        bi.filter = SDL_GPU_FILTER_LINEAR;
+        bi.filter = (settings_.texture_filter == 0) ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
         SDL_BlitGPUTexture(impl_->frame_cmd, &bi);
     }
     SDL_SubmitGPUCommandBuffer(impl_->frame_cmd);

@@ -232,6 +232,7 @@ constexpr const char *kPostShaderHlsl = R"(
 cbuffer PostConstants : register(b0) {
     float4 src_info;  // xy: texel size (1/w, 1/h), zw: internal res w, h
     float4 out_info;  // xy: viewport w, h, z: shader_preset, w: interp_t
+    float4 fsr_info;  // x: filter_mode (0:Near,1:Lin,2:FSR1 Bal,3:FSR1 Ultra,4:FSR3 Temporal), y: frame_gen, z: scale_mode, w: sharp
 };
 
 struct VSIn {
@@ -259,22 +260,117 @@ float luma(float3 c) {
     return dot(c, float3(0.299f, 0.587f, 0.114f));
 }
 
-float3 sample_frame(float2 uv) {
-    float3 cur = tex_curr.Sample(samp_lin, uv).rgb;
-    if (out_info.w < 0.999f) {
-        float3 prv = tex_prev.Sample(samp_lin, uv).rgb;
-        return lerp(prv, cur, out_info.w);
+// Fast 5-direction optical-flow motion estimator (invoked at most once per pixel).
+float2 estimate_mv(float2 uv, float2 rcp) {
+    float3 cC = tex_curr.Sample(samp_lin, uv).rgb;
+    float3 p0 = tex_prev.Sample(samp_lin, uv).rgb;
+    if (dot(abs(cC - p0), float3(1.0f, 1.0f, 1.0f)) < 0.018f) {
+        return float2(0.0f, 0.0f);
     }
-    return cur;
+    float3 cE = tex_curr.Sample(samp_lin, uv + float2( rcp.x, 0.0f)).rgb;
+    float3 cS = tex_curr.Sample(samp_lin, uv + float2(0.0f,  rcp.y)).rgb;
+    float best_sad = dot(abs(cC - p0), float3(1.0f, 1.0f, 1.0f)) * 0.85f;
+    float2 best_mv = float2(0.0f, 0.0f);
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        float2 d = (i == 0) ? float2( 2.0f,  0.0f) :
+                   (i == 1) ? float2(-2.0f,  0.0f) :
+                   (i == 2) ? float2( 0.0f,  2.0f) :
+                              float2( 0.0f, -2.0f);
+        float2 mv = d * rcp;
+        float3 pC = tex_prev.Sample(samp_lin, uv + mv).rgb;
+        float3 pE = tex_prev.Sample(samp_lin, uv + mv + float2( rcp.x, 0.0f)).rgb;
+        float3 pS = tex_prev.Sample(samp_lin, uv + mv + float2(0.0f,  rcp.y)).rgb;
+        float sad = (dot(abs(cC - pC), float3(1.0f, 1.0f, 1.0f)) +
+                     dot(abs(cE - pE) + abs(cS - pS), float3(0.5f, 0.5f, 0.5f))) * 0.55f;
+        if (sad < best_sad) {
+            best_sad = sad;
+            best_mv = mv;
+        }
+    }
+    return best_mv;
+}
+
+float3 sample_base(float2 uv) {
+    if ((int)round(fsr_info.x) == 0) {
+        uv = (floor(uv * src_info.zw) + 0.5f) * src_info.xy;
+    }
+    return tex_curr.Sample(samp_lin, uv).rgb;
+}
+
+float3 apply_temporal_fsr3(float3 col, float2 uv, float2 rcp, int filt) {
+    if (out_info.w < 0.999f) {
+        if ((int)round(fsr_info.y) == 1) {
+            float2 mv = estimate_mv(uv, rcp);
+            float t = out_info.w;
+            float3 fwd = tex_prev.Sample(samp_lin, uv + mv * t).rgb;
+            float3 bwd = tex_curr.Sample(samp_lin, uv - mv * (1.0f - t)).rgb;
+            return lerp(fwd, bwd, t);
+        }
+        float3 prv = tex_prev.Sample(samp_lin, uv).rgb;
+        return lerp(prv, col, out_info.w);
+    }
+    if (filt == 4) {
+        float2 mv = estimate_mv(uv, rcp);
+        float3 prv = tex_prev.Sample(samp_lin, uv + mv).rgb;
+        float3 n = tex_curr.Sample(samp_lin, uv + float2(0.0f, -rcp.y)).rgb;
+        float3 s = tex_curr.Sample(samp_lin, uv + float2(0.0f,  rcp.y)).rgb;
+        float3 e = tex_curr.Sample(samp_lin, uv + float2( rcp.x, 0.0f)).rgb;
+        float3 w = tex_curr.Sample(samp_lin, uv + float2(-rcp.x, 0.0f)).rgb;
+        float3 mn = min(col, min(min(n, s), min(e, w)));
+        float3 mx = max(col, max(max(n, s), max(e, w)));
+        return lerp(col, clamp(prv, mn, mx), 0.28f);
+    }
+    return col;
+}
+
+// GPU FidelityFX FSR EASU directional edge-adaptive reconstruct + RCAS contrast sharpen.
+float3 apply_fsr_rcas(float2 uv, float2 rcp, float sharp) {
+    float3 e = sample_base(uv);
+    float3 n = sample_base(uv + float2(0.0f, -rcp.y));
+    float3 s = sample_base(uv + float2(0.0f,  rcp.y));
+    float3 w = sample_base(uv + float2(-rcp.x, 0.0f));
+    float3 ea = sample_base(uv + float2( rcp.x, 0.0f));
+    float3 nw = sample_base(uv + float2(-rcp.x, -rcp.y));
+    float3 ne = sample_base(uv + float2( rcp.x, -rcp.y));
+    float3 sw = sample_base(uv + float2(-rcp.x,  rcp.y));
+    float3 se = sample_base(uv + float2( rcp.x,  rcp.y));
+
+    // Edge-directed EASU blend along the flatter gradient axis to smooth stair-stepping.
+    float gx = abs(luma(ea) - luma(w));
+    float gy = abs(luma(s) - luma(n));
+    float2 dir = (gx > gy) ? float2(0.0f, rcp.y * 0.35f) : float2(rcp.x * 0.35f, 0.0f);
+    float3 easu = e * 0.52f + 0.24f * (sample_base(uv + dir) + sample_base(uv - dir));
+    float3 mn = min(e, min(min(n, s), min(w, ea)));
+    float3 mx = max(e, max(max(n, s), max(w, ea)));
+    easu = clamp(easu, mn, mx);
+
+    // RCAS (Robust Contrast-Adaptive Sharpening) strictly clamped against overshoot halos.
+    float3 mn4 = min(min(n, s), min(w, ea));
+    float3 mx4 = max(max(n, s), max(w, ea));
+    float3 minL = min(mn4, easu);
+    float3 maxL = max(mx4, easu);
+    float3 hitMin = minL / max(4.0f * maxL, float3(1e-4f, 1e-4f, 1e-4f));
+    float3 hitMax = (1.0f - maxL) / max(4.0f * minL - 4.0f, float3(-1e-4f, -1e-4f, -1e-4f));
+    float3 lobe = max(-hitMin, -hitMax);
+    float peak = -1.0f / lerp(10.0f, 4.5f, saturate(sharp));
+    float3 wgt = clamp(lobe * 0.25f, float3(peak, peak, peak), float3(0.0f, 0.0f, 0.0f));
+    float rcpL = 1.0f / max(1.0f + 4.0f * ((wgt.r + wgt.g + wgt.b) * 0.333333f), 0.25f);
+    float w_avg = (wgt.r + wgt.g + wgt.b) * 0.333333f;
+    float3 rcas = (easu + w_avg * (n + s + w + ea)) * rcpL;
+    // Also suppress diagonal ringing via 3x3 bounds
+    float3 mn9 = min(mn, min(min(nw, ne), min(sw, se)));
+    float3 mx9 = max(mx, max(max(nw, ne), max(sw, se)));
+    return clamp(rcas, mn9, mx9);
 }
 
 // Fast FXAA edge anti-aliasing across internal resolution buffer.
 float3 apply_fxaa(float2 uv, float2 rcp) {
-    float3 cM = sample_frame(uv);
-    float3 cNW = sample_frame(uv + float2(-rcp.x, -rcp.y));
-    float3 cNE = sample_frame(uv + float2( rcp.x, -rcp.y));
-    float3 cSW = sample_frame(uv + float2(-rcp.x,  rcp.y));
-    float3 cSE = sample_frame(uv + float2( rcp.x,  rcp.y));
+    float3 cM = sample_base(uv);
+    float3 cNW = sample_base(uv + float2(-rcp.x, -rcp.y));
+    float3 cNE = sample_base(uv + float2( rcp.x, -rcp.y));
+    float3 cSW = sample_base(uv + float2(-rcp.x,  rcp.y));
+    float3 cSE = sample_base(uv + float2( rcp.x,  rcp.y));
 
     float lNW = luma(cNW), lNE = luma(cNE), lSW = luma(cSW), lSE = luma(cSE), lM = luma(cM);
     float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
@@ -288,26 +384,35 @@ float3 apply_fxaa(float2 uv, float2 rcp) {
     float rcpDirMin = 1.0f / (min(abs(dir.x), abs(dir.y)) + dirReduce);
     dir = clamp(dir * rcpDirMin, float2(-6.0f, -6.0f), float2(6.0f, 6.0f)) * rcp;
 
-    float3 rgbA = 0.5f * (sample_frame(uv + dir * (1.0f / 3.0f - 0.5f)) +
-                          sample_frame(uv + dir * (2.0f / 3.0f - 0.5f)));
-    float3 rgbB = rgbA * 0.5f + 0.25f * (sample_frame(uv + dir * -0.5f) + sample_frame(uv + dir * 0.5f));
+    float3 rgbA = 0.5f * (sample_base(uv + dir * (1.0f / 3.0f - 0.5f)) +
+                          sample_base(uv + dir * (2.0f / 3.0f - 0.5f)));
+    float3 rgbB = rgbA * 0.5f + 0.25f * (sample_base(uv + dir * -0.5f) + sample_base(uv + dir * 0.5f));
     float lB = luma(rgbB);
     return (lB < lMin || lB > lMax) ? rgbA : rgbB;
 }
 
 float4 PSMain(PSIn input) : SV_Target {
     int preset = (int)round(out_info.z);
+    int filt = (int)round(fsr_info.x);
     float2 rcp = src_info.xy;
 
+    float3 col;
+    if (filt >= 2) {
+        col = apply_fsr_rcas(input.uv, rcp, fsr_info.w);
+    } else if (preset != 0 && filt != 0) {
+        col = apply_fxaa(input.uv, rcp);
+    } else {
+        col = sample_base(input.uv);
+    }
+    col = apply_temporal_fsr3(col, input.uv, rcp, filt);
+
     if (preset == 0) {
-        return float4(sample_frame(input.uv), 1.0f);
+        return float4(col, 1.0f);
     }
 
-    float3 col = apply_fxaa(input.uv, rcp);
-
-    if (preset == 2) { // Persona Vibrance + FXAA + micro-sharpen
-        float3 blur = 0.25f * (sample_frame(input.uv + float2(rcp.x, 0)) + sample_frame(input.uv - float2(rcp.x, 0)) +
-                               sample_frame(input.uv + float2(0, rcp.y)) + sample_frame(input.uv - float2(0, rcp.y)));
+    if (preset == 2) { // Persona Vibrance + micro-sharpen
+        float3 blur = 0.25f * (sample_base(input.uv + float2(rcp.x, 0)) + sample_base(input.uv - float2(rcp.x, 0)) +
+                               sample_base(input.uv + float2(0, rcp.y)) + sample_base(input.uv - float2(0, rcp.y)));
         col = saturate(col + (col - blur) * 0.28f);
         float maxC = max(col.r, max(col.g, col.b));
         float minC = min(col.r, min(col.g, col.b));
@@ -320,25 +425,25 @@ float4 PSMain(PSIn input) : SV_Target {
         float grille = sin(input.uv.x * out_info.x * 1.15f);
         float mask = 0.90f + 0.10f * scan;
         float sub = 0.96f + 0.04f * grille;
-        float3 bloom = 0.25f * (sample_frame(input.uv + float2(rcp.x * 1.5f, 0)) +
-                                sample_frame(input.uv - float2(rcp.x * 1.5f, 0)) +
-                                sample_frame(input.uv + float2(0, rcp.y * 1.5f)) +
-                                sample_frame(input.uv - float2(0, rcp.y * 1.5f)));
+        float3 bloom = 0.25f * (sample_base(input.uv + float2(rcp.x * 1.5f, 0)) +
+                                sample_base(input.uv - float2(rcp.x * 1.5f, 0)) +
+                                sample_base(input.uv + float2(0, rcp.y * 1.5f)) +
+                                sample_base(input.uv - float2(0, rcp.y * 1.5f)));
         col = saturate((col * 1.06f + max(bloom - 0.55f, 0.0f) * 0.25f) * mask * sub);
     } else if (preset == 4) { // Crisp Bloom + Sharpen
-        float3 b0 = sample_frame(input.uv + float2( rcp.x * 2.5f,  rcp.y * 2.5f));
-        float3 b1 = sample_frame(input.uv + float2(-rcp.x * 2.5f,  rcp.y * 2.5f));
-        float3 b2 = sample_frame(input.uv + float2( rcp.x * 2.5f, -rcp.y * 2.5f));
-        float3 b3 = sample_frame(input.uv + float2(-rcp.x * 2.5f, -rcp.y * 2.5f));
+        float3 b0 = sample_base(input.uv + float2( rcp.x * 2.5f,  rcp.y * 2.5f));
+        float3 b1 = sample_base(input.uv + float2(-rcp.x * 2.5f,  rcp.y * 2.5f));
+        float3 b2 = sample_base(input.uv + float2( rcp.x * 2.5f, -rcp.y * 2.5f));
+        float3 b3 = sample_base(input.uv + float2(-rcp.x * 2.5f, -rcp.y * 2.5f));
         float3 glow = max((b0 + b1 + b2 + b3) * 0.25f - 0.62f, 0.0f);
-        float3 lap = 0.25f * (sample_frame(input.uv + float2(rcp.x, 0)) + sample_frame(input.uv - float2(rcp.x, 0)) +
-                              sample_frame(input.uv + float2(0, rcp.y)) + sample_frame(input.uv - float2(0, rcp.y)));
+        float3 lap = 0.25f * (sample_base(input.uv + float2(rcp.x, 0)) + sample_base(input.uv - float2(rcp.x, 0)) +
+                              sample_base(input.uv + float2(0, rcp.y)) + sample_base(input.uv - float2(0, rcp.y)));
         col = saturate(col + (col - lap) * 0.42f + glow * 0.45f);
     } else if (preset == 5) { // Cel Ink Outline
-        float n = luma(sample_frame(input.uv + float2(0.0f, -rcp.y)));
-        float s = luma(sample_frame(input.uv + float2(0.0f,  rcp.y)));
-        float e = luma(sample_frame(input.uv + float2( rcp.x, 0.0f)));
-        float w = luma(sample_frame(input.uv + float2(-rcp.x, 0.0f)));
+        float n = luma(sample_base(input.uv + float2(0.0f, -rcp.y)));
+        float s = luma(sample_base(input.uv + float2(0.0f,  rcp.y)));
+        float e = luma(sample_base(input.uv + float2( rcp.x, 0.0f)));
+        float w = luma(sample_base(input.uv + float2(-rcp.x, 0.0f)));
         float edge = saturate((abs(n - s) + abs(e - w)) * 2.2f - 0.16f);
         edge = min(edge, 0.72f);
         float lm = luma(col);
@@ -353,10 +458,10 @@ float4 PSMain(PSIn input) : SV_Target {
         float3 warm = float3(col.r * 1.06f + 0.015f, col.g * 1.01f, col.b * 0.93f);
         col = saturate(warm * vig);
     } else if (preset == 8) { // CAS Adaptive Sharpen
-        float3 a = sample_frame(input.uv + float2( rcp.x, 0.0f));
-        float3 b = sample_frame(input.uv + float2(-rcp.x, 0.0f));
-        float3 c = sample_frame(input.uv + float2(0.0f,  rcp.y));
-        float3 d = sample_frame(input.uv + float2(0.0f, -rcp.y));
+        float3 a = sample_base(input.uv + float2( rcp.x, 0.0f));
+        float3 b = sample_base(input.uv + float2(-rcp.x, 0.0f));
+        float3 c = sample_base(input.uv + float2(0.0f,  rcp.y));
+        float3 d = sample_base(input.uv + float2(0.0f, -rcp.y));
         float3 mn = min(col, min(min(a, b), min(c, d)));
         float3 mx = max(col, max(max(a, b), max(c, d)));
         float3 sharp = col + (col * 4.0f - (a + b + c + d)) * 0.18f;
@@ -424,6 +529,7 @@ struct GeConstants {
 struct PostConstants {
     float src_info[4]{};
     float out_info[4]{};
+    float fsr_info[4]{};
 };
 
 struct CachedGpuTexture {
@@ -576,6 +682,8 @@ struct D3D11GpuBackend::Impl {
     std::unordered_map<std::uint64_t, ID3D11DepthStencilState *> ds_cache;
     std::unordered_map<std::uint64_t, ID3D11BlendState *> blend_cache;
     std::unordered_map<std::uint64_t, CachedGpuTexture> textures;
+    std::unordered_map<std::uint32_t, CachedGpuTexture> dynamic_textures;
+    std::unordered_map<std::uint32_t, std::pair<std::uint64_t, int>> tex_churn;
     std::unordered_map<std::uint32_t, GpuRenderTarget> targets;
 
     std::vector<GeVertex> ge_verts;
@@ -667,6 +775,13 @@ struct D3D11GpuBackend::Impl {
             safe_release(t.srv);
         }
         textures.clear();
+        for (auto &[a, t] : dynamic_textures) {
+            (void)a;
+            safe_release(t.tex);
+            safe_release(t.srv);
+        }
+        dynamic_textures.clear();
+        tex_churn.clear();
     }
 
     GpuRenderTarget *get_or_create_target(std::uint32_t addr, int scale) {
@@ -717,16 +832,24 @@ struct D3D11GpuBackend::Impl {
         const std::uint64_t base_key = texture_key(memory, tex);
 
         thread_local std::vector<std::uint32_t> raw_rgba;
+        const std::uint32_t norm_addr = tex.address & 0x1FFFFFFFu;
+        auto &churn_entry = tex_churn[norm_addr];
+        if (churn_entry.first != base_key) {
+            churn_entry.first = base_key;
+            if (churn_entry.second < 10) ++churn_entry.second;
+        }
+        const bool is_video_or_dynamic = (churn_entry.second >= 2) ||
+            (tex.width >= 480u && tex.height >= 240u && tex.format == TextureFormat::Rgba8888);
+
         HdTextureImage hd_img{};
         std::uint64_t pack_id = 0u;
         bool has_hd = false;
-        if (cfg.hd_textures && pack.has_entries()) {
+        if (!is_video_or_dynamic && cfg.hd_textures && pack.has_entries()) {
             has_hd = pack.lookup_or_queue(memory, tex, nullptr, hd_img, pack_id);
         }
 
-        const std::uint32_t norm_addr = tex.address & 0x1FFFFFFFu;
         const bool is_render_target = (targets.find(norm_addr) != targets.end());
-        const bool eligible_2d = !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
+        const bool eligible_2d = !is_video_or_dynamic && !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
         const int active_xbrz = (cfg.xbrz_scale >= 2 && eligible_2d) ? cfg.xbrz_scale : 0;
         const bool active_hd_detail = (cfg.hd_textures && active_xbrz == 0 && eligible_2d);
         const std::uint64_t cache_key = base_key ^ (static_cast<std::uint64_t>(active_xbrz) << 58u) ^
@@ -734,6 +857,53 @@ struct D3D11GpuBackend::Impl {
                                         (static_cast<std::uint64_t>(cfg.prompt_style) << 54u) ^
                                         (pack_id * 0x9E3779B97F4A7C15ull);
         ++draw_serial;
+
+        if (is_video_or_dynamic) {
+            auto dit = dynamic_textures.find(norm_addr);
+            if (dit != dynamic_textures.end() && dit->second.pack_id == base_key &&
+                dit->second.orig_w == tex.width && dit->second.orig_h == tex.height) {
+                dit->second.last_used = draw_serial;
+                return &dit->second;
+            }
+            if (!decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
+            if (dit != dynamic_textures.end() && dit->second.tex != nullptr &&
+                dit->second.gpu_w == static_cast<int>(tex.width) && dit->second.gpu_h == static_cast<int>(tex.height)) {
+                ctx->UpdateSubresource(dit->second.tex, 0, nullptr, raw_rgba.data(),
+                    static_cast<UINT>(tex.width * 4u), 0);
+                dit->second.pack_id = base_key;
+                dit->second.last_used = draw_serial;
+                return &dit->second;
+            }
+            if (dit != dynamic_textures.end()) {
+                safe_release(dit->second.tex);
+                safe_release(dit->second.srv);
+                dynamic_textures.erase(dit);
+            }
+            D3D11_TEXTURE2D_DESC dtdesc{};
+            dtdesc.Width = tex.width;
+            dtdesc.Height = tex.height;
+            dtdesc.MipLevels = 1;
+            dtdesc.ArraySize = 1;
+            dtdesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            dtdesc.SampleDesc.Count = 1;
+            dtdesc.Usage = D3D11_USAGE_DEFAULT;
+            dtdesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA dsub{raw_rgba.data(), static_cast<UINT>(tex.width * 4u), 0};
+            CachedGpuTexture dyn{};
+            dyn.orig_w = tex.width;
+            dyn.orig_h = tex.height;
+            dyn.gpu_w = tex.width;
+            dyn.gpu_h = tex.height;
+            dyn.pack_id = base_key;
+            dyn.last_used = draw_serial;
+            if (FAILED(dev->CreateTexture2D(&dtdesc, &dsub, &dyn.tex)) ||
+                FAILED(dev->CreateShaderResourceView(dyn.tex, nullptr, &dyn.srv))) {
+                safe_release(dyn.tex);
+                safe_release(dyn.srv);
+                return nullptr;
+            }
+            return &dynamic_textures.emplace(norm_addr, dyn).first->second;
+        }
 
         if (auto it = textures.find(cache_key); it != textures.end()) {
             it->second.last_used = draw_serial;
@@ -1426,12 +1596,25 @@ void D3D11GpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
     if (impl_->active_scene_srv == nullptr) return;
 
     float dst_x = 0.0f, dst_y = 0.0f, dst_w = static_cast<float>(out_w_), dst_h = static_cast<float>(out_h_);
+    float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
     if (settings_.scaling_mode == 1 && out_w_ >= static_cast<int>(kNativeW) && out_h_ >= static_cast<int>(kNativeH)) {
         const int s = std::max(1, std::min(out_w_ / static_cast<int>(kNativeW), out_h_ / static_cast<int>(kNativeH)));
         dst_w = static_cast<float>(static_cast<int>(kNativeW) * s);
         dst_h = static_cast<float>(static_cast<int>(kNativeH) * s);
         dst_x = (static_cast<float>(out_w_) - dst_w) * 0.5f;
         dst_y = (static_cast<float>(out_h_) - dst_h) * 0.5f;
+    } else if (settings_.scaling_mode == 3) {
+        const float target_aspect = static_cast<float>(kNativeW) / static_cast<float>(kNativeH);
+        const float win_aspect = out_h_ > 0 ? static_cast<float>(out_w_) / static_cast<float>(out_h_) : target_aspect;
+        if (win_aspect > target_aspect) {
+            const float keep_v = target_aspect / win_aspect;
+            v0 = (1.0f - keep_v) * 0.5f;
+            v1 = 1.0f - v0;
+        } else {
+            const float keep_u = win_aspect / target_aspect;
+            u0 = (1.0f - keep_u) * 0.5f;
+            u1 = 1.0f - u0;
+        }
     } else if (settings_.scaling_mode == 0) {
         const float target_aspect = static_cast<float>(kNativeW) / static_cast<float>(kNativeH);
         const float win_aspect = out_h_ > 0 ? static_cast<float>(out_w_) / static_cast<float>(out_h_) : target_aspect;
@@ -1452,8 +1635,8 @@ void D3D11GpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
     const float y1 = 1.0f - ((dst_y + dst_h) / static_cast<float>(out_h_)) * 2.0f;
 
     const PostVertex quad[6] = {
-        {x0, y0, 0.0f, 0.0f}, {x1, y0, 1.0f, 0.0f}, {x0, y1, 0.0f, 1.0f},
-        {x1, y0, 1.0f, 0.0f}, {x1, y1, 1.0f, 1.0f}, {x0, y1, 0.0f, 1.0f},
+        {x0, y0, u0, v0}, {x1, y0, u1, v0}, {x0, y1, u0, v1},
+        {x1, y0, u1, v0}, {x1, y1, u1, v1}, {x0, y1, u0, v1},
     };
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(impl_->ctx->Map(impl_->post_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1473,6 +1656,10 @@ void D3D11GpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
                       impl_->prev_scene_h == impl_->active_scene_h)
         ? std::clamp(interp_t, 0.0f, 1.0f)
         : 1.0f;
+    pc.fsr_info[0] = static_cast<float>(settings_.texture_filter);
+    pc.fsr_info[1] = static_cast<float>(frame_gen_mode);
+    pc.fsr_info[2] = static_cast<float>(settings_.scaling_mode);
+    pc.fsr_info[3] = (settings_.texture_filter == 3) ? 0.85f : (settings_.texture_filter == 4 ? 0.65f : 0.35f);
     if (SUCCEEDED(impl_->ctx->Map(impl_->post_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         std::memcpy(mapped.pData, &pc, sizeof(pc));
         impl_->ctx->Unmap(impl_->post_cb, 0);
@@ -1490,7 +1677,7 @@ void D3D11GpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
         impl_->active_scene_srv,
         impl_->prev_scene_srv != nullptr ? impl_->prev_scene_srv : impl_->active_scene_srv};
     impl_->ctx->PSSetShaderResources(0, 2, srvs);
-    ID3D11SamplerState *samp = (settings_.texture_filter == 0 && settings_.shader_preset == 0)
+    ID3D11SamplerState *samp = (settings_.texture_filter == 0)
         ? impl_->samp_nearest_clamp
         : impl_->samp_linear_clamp;
     impl_->ctx->PSSetSamplers(0, 1, &samp);

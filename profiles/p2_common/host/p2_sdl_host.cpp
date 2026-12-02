@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -144,7 +145,8 @@ constexpr float kPanelH = 266.0f;
 [[nodiscard]] const char *scaling_label(int mode) noexcept {
     switch (mode) {
     case 1: return "Integer Scale";
-    case 2: return "Stretch";
+    case 2: return "Stretch (Fill)";
+    case 3: return "16:9 Fill (Crop)";
     case 0:
     default: return "Aspect Fit";
     }
@@ -152,11 +154,12 @@ constexpr float kPanelH = 266.0f;
 
 [[nodiscard]] const char *upscaler_label(int mode) noexcept {
     switch (mode) {
+    case 0: return "Nearest (Crisp)";
     case 1: return "Linear (Smooth)";
     case 2: return "FSR 1.0 (Balanced)";
     case 3: return "FSR 1.0 (Ultra Crisp)";
-    case 0:
-    default: return "Nearest (Crisp)";
+    case 4:
+    default: return "FSR 3.0 (Temporal)";
     }
 }
 
@@ -165,7 +168,7 @@ constexpr float kPanelH = 266.0f;
     case 0: return "Off";
     case 2: return "Blend Smooth";
     case 1:
-    default: return "Motion Smooth (Auto)";
+    default: return "FSR 3 Motion FG";
     }
 }
 
@@ -349,17 +352,28 @@ std::string SdlHost::config_file_path() const {
 
 void SdlHost::load_config() {
     settings_ = DisplaySettings{};
-    std::string path = config_file_path();
-    std::ifstream in(path);
+    const std::string local_path = config_file_path();
+    std::string chosen_path;
+    std::error_code ec;
+    const bool local_exists = std::filesystem::exists(local_path, ec);
+    if (local_exists) chosen_path = local_path;
 #if defined(P2_HAS_SDL3)
-    if (!in) {
-        if (char *pref = SDL_GetPrefPath("Persona2Recomp", "Persona2")) {
-            const std::string pref_path = std::string(pref) + "p2_config.ini";
-            SDL_free(pref);
-            in.open(pref_path);
+    if (char *pref = SDL_GetPrefPath("Persona2Recomp", "Persona2")) {
+        const std::string pref_path = std::string(pref) + "p2_config.ini";
+        SDL_free(pref);
+        if (std::filesystem::exists(pref_path, ec)) {
+            if (!local_exists) {
+                chosen_path = pref_path;
+            } else {
+                const auto lt = std::filesystem::last_write_time(local_path, ec);
+                const auto pt = std::filesystem::last_write_time(pref_path, ec);
+                if (!ec && pt > lt) chosen_path = pref_path;
+            }
         }
     }
 #endif
+    if (chosen_path.empty()) return;
+    std::ifstream in(chosen_path);
     if (!in) return;
 
     std::string line;
@@ -371,8 +385,8 @@ void SdlHost::load_config() {
         const int val = std::atoi(val_str.c_str());
         if (key == "resolution_index") settings_.resolution_index = std::clamp(val, 0, static_cast<int>(kResolutions.size()) - 1);
         else if (key == "fullscreen") settings_.fullscreen = (val != 0);
-        else if (key == "scaling_mode") settings_.scaling_mode = std::clamp(val, 0, 2);
-        else if (key == "texture_filter") settings_.texture_filter = std::clamp(val, 0, 3);
+        else if (key == "scaling_mode") settings_.scaling_mode = std::clamp(val, 0, 3);
+        else if (key == "texture_filter") settings_.texture_filter = std::clamp(val, 0, 4);
         else if (key == "frame_gen") settings_.frame_gen = std::clamp(val, 0, 2);
         else if (key == "framerate_mode") settings_.framerate_mode = std::clamp(val, 0, 3);
         else if (key == "sim_speed_mode") settings_.sim_speed_mode = std::clamp(val, 0, 1);
@@ -405,46 +419,47 @@ void SdlHost::load_config() {
     }
 }
 
-void SdlHost::save_config() const {
+void SdlHost::save_config(bool force_user_save) const {
     if (headless_) return;
-    std::string path = config_file_path();
-    std::ofstream out(path, std::ios::trunc);
-#if defined(P2_HAS_SDL3)
-    if (!out) {
-        if (char *pref = SDL_GetPrefPath("Persona2Recomp", "Persona2")) {
-            path = std::string(pref) + "p2_config.ini";
-            SDL_free(pref);
-            out.open(path, std::ios::trunc);
+    if (!force_user_save && skip_auto_save_) return;
+    const auto write_to = [&](const std::string &target_path) {
+        std::ofstream out(target_path, std::ios::trunc);
+        if (!out) return;
+        out << "resolution_index=" << settings_.resolution_index << "\n"
+            << "fullscreen=" << (settings_.fullscreen ? 1 : 0) << "\n"
+            << "scaling_mode=" << settings_.scaling_mode << "\n"
+            << "texture_filter=" << settings_.texture_filter << "\n"
+            << "frame_gen=" << settings_.frame_gen << "\n"
+            << "framerate_mode=" << settings_.framerate_mode << "\n"
+            << "sim_speed_mode=" << settings_.sim_speed_mode << "\n"
+            << "vsync=" << (settings_.vsync ? 1 : 0) << "\n"
+            << "show_fps_hud=" << (settings_.show_fps_hud ? 1 : 0) << "\n"
+            << "master_volume=" << settings_.master_volume << "\n"
+            << "muted=" << (settings_.muted ? 1 : 0) << "\n"
+            << "discord_rpc=" << (settings_.discord_rpc ? 1 : 0) << "\n"
+            << "discord_app_id=" << settings_.discord_app_id << "\n"
+            << "gpu_backend=" << settings_.gpu_backend << "\n"
+            << "internal_scale=" << settings_.internal_scale << "\n"
+            << "hd_textures=" << (settings_.hd_textures ? 1 : 0) << "\n"
+            << "xbrz_scale=" << settings_.xbrz_scale << "\n"
+            << "shader_preset=" << settings_.shader_preset << "\n"
+            << "audio_quality=" << settings_.audio_quality << "\n"
+            << "prompt_style=" << settings_.prompt_style << "\n"
+            << "show_control_hints=" << (settings_.show_control_hints ? 1 : 0) << "\n";
+        for (int i = 0; i < kGameActionCount; ++i) {
+            out << "bind_kb_" << i << "=" << settings_.controls.key_primary[static_cast<std::size_t>(i)] << "\n"
+                << "bind_kb2_" << i << "=" << settings_.controls.key_secondary[static_cast<std::size_t>(i)] << "\n"
+                << "bind_pad_" << i << "=" << settings_.controls.pad_button[static_cast<std::size_t>(i)] << "\n";
         }
+    };
+    write_to(config_file_path());
+#if defined(P2_HAS_SDL3)
+    if (char *pref = SDL_GetPrefPath("Persona2Recomp", "Persona2")) {
+        const std::string pref_path = std::string(pref) + "p2_config.ini";
+        SDL_free(pref);
+        write_to(pref_path);
     }
 #endif
-    if (!out) return;
-    out << "resolution_index=" << settings_.resolution_index << "\n"
-        << "fullscreen=" << (settings_.fullscreen ? 1 : 0) << "\n"
-        << "scaling_mode=" << settings_.scaling_mode << "\n"
-        << "texture_filter=" << settings_.texture_filter << "\n"
-        << "frame_gen=" << settings_.frame_gen << "\n"
-        << "framerate_mode=" << settings_.framerate_mode << "\n"
-        << "sim_speed_mode=" << settings_.sim_speed_mode << "\n"
-        << "vsync=" << (settings_.vsync ? 1 : 0) << "\n"
-        << "show_fps_hud=" << (settings_.show_fps_hud ? 1 : 0) << "\n"
-        << "master_volume=" << settings_.master_volume << "\n"
-        << "muted=" << (settings_.muted ? 1 : 0) << "\n"
-        << "discord_rpc=" << (settings_.discord_rpc ? 1 : 0) << "\n"
-        << "discord_app_id=" << settings_.discord_app_id << "\n"
-        << "gpu_backend=" << settings_.gpu_backend << "\n"
-        << "internal_scale=" << settings_.internal_scale << "\n"
-        << "hd_textures=" << (settings_.hd_textures ? 1 : 0) << "\n"
-        << "xbrz_scale=" << settings_.xbrz_scale << "\n"
-        << "shader_preset=" << settings_.shader_preset << "\n"
-        << "audio_quality=" << settings_.audio_quality << "\n"
-        << "prompt_style=" << settings_.prompt_style << "\n"
-        << "show_control_hints=" << (settings_.show_control_hints ? 1 : 0) << "\n";
-    for (int i = 0; i < kGameActionCount; ++i) {
-        out << "bind_kb_" << i << "=" << settings_.controls.key_primary[static_cast<std::size_t>(i)] << "\n"
-            << "bind_kb2_" << i << "=" << settings_.controls.key_secondary[static_cast<std::size_t>(i)] << "\n"
-            << "bind_pad_" << i << "=" << settings_.controls.pad_button[static_cast<std::size_t>(i)] << "\n";
-    }
 }
 
 void SdlHost::apply_framerate_setting() {
@@ -468,6 +483,11 @@ void SdlHost::apply_framerate_setting() {
         break;
     }
     last_present_ = std::chrono::steady_clock::now();
+    fps_window_start_ = last_present_;
+    if (renderer_ != nullptr) {
+        const bool want_sw_vsync = settings_.vsync && (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
+        SDL_SetRenderVSync(renderer_, want_sw_vsync ? 1 : 0);
+    }
     kernel().set_real_time_pacing(lock_30hz_ && (settings_.sim_speed_mode == 0) && !headless_);
     update_title();
 }
@@ -594,7 +614,8 @@ void SdlHost::apply_window_and_graphics(bool resize_window) {
         SDL_SetTextureScaleMode(texture_, settings_.texture_filter == 0 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
     }
     if (renderer_ != nullptr) {
-        SDL_SetRenderVSync(renderer_, settings_.vsync ? 1 : 0);
+        const bool want_sw_vsync = settings_.vsync && (settings_.framerate_mode != 3) && (settings_.sim_speed_mode == 0);
+        SDL_SetRenderVSync(renderer_, want_sw_vsync ? 1 : 0);
     }
     set_master_volume(settings_.master_volume);
     set_muted(settings_.muted || (std::getenv("P2_MUTE") != nullptr));
@@ -703,29 +724,36 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
     }
 
     load_config();
+    skip_auto_save_ = (!dump_frame_path_.empty() || max_frames_ > 0u || std::getenv("P2_NO_CONFIG_SAVE") != nullptr);
     if (target_hz >= 55.0 && settings_.framerate_mode == 0) settings_.framerate_mode = 1;
     if (std::getenv("P2_UNLOCK_FPS") != nullptr) {
         settings_.framerate_mode = 3;
         settings_.sim_speed_mode = 1;
+        skip_auto_save_ = true;
     }
-    if (std::getenv("P2_SW_GPU") != nullptr) settings_.gpu_backend = 0;
-    if (std::getenv("P2_VULKAN") != nullptr) settings_.gpu_backend = 2;
+    if (std::getenv("P2_SW_GPU") != nullptr) { settings_.gpu_backend = 0; skip_auto_save_ = true; }
+    if (std::getenv("P2_VULKAN") != nullptr) { settings_.gpu_backend = 2; skip_auto_save_ = true; }
     if (const char *scale_env = std::getenv("P2_INTERNAL_SCALE"); scale_env != nullptr && scale_env[0] != '\0') {
         settings_.internal_scale = std::clamp(std::atoi(scale_env), 1, 4);
+        skip_auto_save_ = true;
     }
     if (const char *xbrz_env = std::getenv("P2_XBRZ"); xbrz_env != nullptr && xbrz_env[0] != '\0') {
         const int xv = std::atoi(xbrz_env);
         settings_.xbrz_scale = (xv == 2 || xv == 3 || xv == 4 || xv == 5 || xv == 6) ? xv : 0;
+        skip_auto_save_ = true;
     }
     if (const char *shader_env = std::getenv("P2_SHADER"); shader_env != nullptr && shader_env[0] != '\0') {
         settings_.shader_preset = std::clamp(std::atoi(shader_env), 0, 8);
+        skip_auto_save_ = true;
     }
     if (const char *tab_env = std::getenv("P2_OPEN_SETTINGS_TAB"); tab_env != nullptr && tab_env[0] != '\0') {
         settings_open_ = true;
         menu_tab_ = std::clamp(std::atoi(tab_env), 0, 2);
+        skip_auto_save_ = true;
     }
     if (const char *prompt_env = std::getenv("P2_PROMPT_STYLE"); prompt_env != nullptr && prompt_env[0] != '\0') {
         settings_.prompt_style = std::clamp(std::atoi(prompt_env), 0, 4);
+        skip_auto_save_ = true;
     }
 
     const auto &preset = kResolutions[static_cast<std::size_t>(settings_.resolution_index)];
@@ -777,6 +805,7 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
 }
 
 void SdlHost::shutdown() {
+    save_config();
     discord_presence().shutdown();
     input_.shutdown();
     active_backend_ = 0;
@@ -839,8 +868,8 @@ void SdlHost::adjust_menu_item(int index, int delta) {
             resize_win = true;
             break;
         case 6: settings_.fullscreen = !settings_.fullscreen; break;
-        case 7: settings_.scaling_mode = wrap_index(settings_.scaling_mode, delta, 3); break;
-        case 8: settings_.texture_filter = wrap_index(settings_.texture_filter, delta, 4); break;
+        case 7: settings_.scaling_mode = wrap_index(settings_.scaling_mode, delta, 4); break;
+        case 8: settings_.texture_filter = wrap_index(settings_.texture_filter, delta, 5); break;
         case 9: settings_.frame_gen = wrap_index(settings_.frame_gen, delta, 3); break;
         case 10: settings_.framerate_mode = wrap_index(settings_.framerate_mode, delta, 4); break;
         case 11:
@@ -851,6 +880,7 @@ void SdlHost::adjust_menu_item(int index, int delta) {
             settings_open_ = false;
             eat_game_input_ = true;
             last_ui_activity_ = std::chrono::steady_clock::now();
+            save_config(true);
             changed = false;
             break;
         default: changed = false; break;
@@ -877,6 +907,7 @@ void SdlHost::adjust_menu_item(int index, int delta) {
             settings_open_ = false;
             eat_game_input_ = true;
             last_ui_activity_ = std::chrono::steady_clock::now();
+            save_config(true);
             changed = false;
             break;
         default: changed = false; break;
@@ -892,13 +923,14 @@ void SdlHost::adjust_menu_item(int index, int delta) {
             settings_open_ = false;
             eat_game_input_ = true;
             last_ui_activity_ = std::chrono::steady_clock::now();
+            save_config(true);
             changed = false;
         }
     }
     if (changed) {
         apply_window_and_graphics(resize_win);
         apply_framerate_setting();
-        save_config();
+        save_config(true);
     }
 }
 
@@ -1004,6 +1036,7 @@ void SdlHost::handle_overlay_mouse_click(float win_x, float win_y) {
         settings_open_ = false;
         eat_game_input_ = true;
         last_ui_activity_ = std::chrono::steady_clock::now();
+        save_config(true);
         return;
     }
 
@@ -1092,7 +1125,7 @@ void SdlHost::pump_events(bool force) {
                 }
                 capturing_action_ = -1;
                 input_.set_bindings(settings_.controls);
-                save_config();
+                save_config(true);
                 continue;
             }
         }
@@ -1119,6 +1152,7 @@ void SdlHost::pump_events(bool force) {
             if ((ev.key.key == SDLK_F1 || ev.key.key == SDLK_F10) && !ev.key.repeat) {
                 capturing_action_ = -1;
                 settings_open_ = !settings_open_;
+                if (!settings_open_) save_config(true);
                 eat_game_input_ = true;
                 last_ui_activity_ = now;
                 menu_cursor_ = std::min(menu_cursor_, current_tab_item_count() - 1);
@@ -1132,6 +1166,7 @@ void SdlHost::pump_events(bool force) {
                     settings_open_ = false;
                     eat_game_input_ = true;
                     last_ui_activity_ = now;
+                    save_config(true);
                     break;
                 case SDLK_TAB:
                 case SDLK_E:
@@ -1216,6 +1251,7 @@ void SdlHost::pump_events(bool force) {
                     settings_open_ = false;
                     eat_game_input_ = true;
                     last_ui_activity_ = now;
+                    save_config(true);
                     break;
                 default:
                     break;
@@ -1612,8 +1648,22 @@ void SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
     int out_h = 544;
     SDL_GetRenderOutputSize(renderer_, &out_w, &out_h);
     SDL_FRect dst{};
+    SDL_FRect src_crop{};
+    bool has_crop = false;
     if (settings_.scaling_mode == 2) {
         dst = {0.0f, 0.0f, static_cast<float>(out_w), static_cast<float>(out_h)};
+    } else if (settings_.scaling_mode == 3) {
+        dst = {0.0f, 0.0f, static_cast<float>(out_w), static_cast<float>(out_h)};
+        const float target_aspect = static_cast<float>(kPspWidth) / static_cast<float>(kPspHeight);
+        const float win_aspect = out_h > 0 ? static_cast<float>(out_w) / static_cast<float>(out_h) : target_aspect;
+        has_crop = true;
+        if (win_aspect > target_aspect) {
+            const float keep_v = target_aspect / win_aspect;
+            src_crop = {0.0f, (1.0f - keep_v) * 0.5f, 1.0f, keep_v};
+        } else {
+            const float keep_u = win_aspect / target_aspect;
+            src_crop = {(1.0f - keep_u) * 0.5f, 0.0f, keep_u, 1.0f};
+        }
     } else if (settings_.scaling_mode == 1 && out_w >= static_cast<int>(kPspWidth) && out_h >= static_cast<int>(kPspHeight)) {
         const int scale = std::max(1, std::min(out_w / static_cast<int>(kPspWidth), out_h / static_cast<int>(kPspHeight)));
         dst.w = static_cast<float>(kPspWidth * static_cast<std::uint32_t>(scale));
@@ -1662,9 +1712,18 @@ void SdlHost::render_and_present_pixels(const std::uint32_t *src_rgba) {
         SDL_UpdateTexture(texture_, nullptr, src_rgba, static_cast<int>(kPspWidth * sizeof(std::uint32_t)));
     }
 
+    SDL_FRect tex_src{};
+    const SDL_FRect *src_ptr = nullptr;
+    if (has_crop) {
+        float tw = static_cast<float>(present_tex == fsr_texture_ ? fsr_tex_w_ : static_cast<int>(kPspWidth));
+        float th = static_cast<float>(present_tex == fsr_texture_ ? fsr_tex_h_ : static_cast<int>(kPspHeight));
+        tex_src = {src_crop.x * tw, src_crop.y * th, src_crop.w * tw, src_crop.h * th};
+        src_ptr = &tex_src;
+    }
+
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
-    SDL_RenderTexture(renderer_, present_tex, nullptr, &dst);
+    SDL_RenderTexture(renderer_, present_tex, src_ptr, &dst);
     render_overlay(0);
     SDL_RenderPresent(renderer_);
 #endif
@@ -1793,21 +1852,29 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
     }
 
     const auto sub_period = std::chrono::microseconds(static_cast<std::int64_t>(1'000'000.0 / sub_hz));
-    const auto base_time = std::chrono::steady_clock::now();
+    const auto base_time = last_present_;
     if (!hw_active && subframes > 1 && have_prev_frame_ && settings_.frame_gen == 1) {
         interpolator_.prepare_motion(prev_frame_rgba_.data(), frame_rgba_.data(),
             static_cast<int>(kPspWidth), static_cast<int>(kPspHeight));
     }
 
+    const bool hw_blocking_vsync = (active_backend_ == 1)
+        ? settings_.vsync
+        : (active_backend_ == 2 ? vulkan_gpu_.uses_blocking_vsync() : false);
     for (int s = 0; s < subframes - 1; ++s) {
         const auto sub_deadline = base_time + sub_period * (s + 1);
         pump_events(true);
         const float t = static_cast<float>(s + 1) / static_cast<float>(subframes);
-        // When VSync is enabled in 60 FPS mode (2 subframes), Present(1) itself paces ~16.67ms cleanly;
-        // combining sleep_until_precise + Present(1) risks missing the next VSync window and dropping to ~47 FPS.
-        const bool hw_vsync_pacer = hw_active && settings_.vsync && (subframes == 2) && !unlock_all;
+        const bool d3d_fg_split_vsync = hw_active && (active_backend_ == 1) && hw_blocking_vsync &&
+                                        (subframes == 2) && !unlock_all;
+        if (d3d_fg_split_vsync) {
+            // Pace subframe 0 just ahead of the mid-interval VBlank and present with sync=0 so
+            // D3D11 never misses VBlank #2 and falls back to 47.5 FPS; final subframe locks on Present(1).
+            sleep_until_precise(sub_deadline - std::chrono::milliseconds(1));
+        }
+        const bool sub_vsync = !unlock_all && !d3d_fg_split_vsync && settings_.vsync;
         if (hw_active) {
-            render_and_present_hw(t, settings_.frame_gen, hw_vsync_pacer);
+            render_and_present_hw(t, settings_.frame_gen, sub_vsync);
         } else {
             const std::uint32_t *sub_src = frame_rgba_.data();
             if (have_prev_frame_ && settings_.frame_gen == 1) {
@@ -1820,20 +1887,26 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
             }
             render_and_present_pixels(sub_src);
         }
-        pace_subframe(sub_deadline, !unlock_all && !hw_vsync_pacer);
+        pace_subframe(sub_deadline, !unlock_all && !d3d_fg_split_vsync && (!hw_active || !hw_blocking_vsync));
     }
 
     const auto final_deadline = base_time + sub_period * subframes;
+    const bool final_hw_vsync = !unlock_all && settings_.vsync;
+    if (hw_active && hw_blocking_vsync && !unlock_all && subframes == 1) {
+        // In 30 Hz VSync mode on a 60 Hz+ display, wait cleanly past the first VBlank (~18ms)
+        // before Present(1) so VSync locks on the 2nd VBlank (33.33ms = 30.0 FPS) without slipping to ~24 FPS.
+        sleep_until_precise(base_time + std::chrono::milliseconds(18));
+    }
     if (hw_active) {
-        render_and_present_hw(1.0f, 0);
+        render_and_present_hw(1.0f, 0, final_hw_vsync);
     } else {
         render_and_present_pixels(frame_rgba_.data());
         prev_frame_rgba_ = frame_rgba_;
         have_prev_frame_ = true;
     }
-    // Kernel real-time pacing locks guest virtual time (including 44.1kHz audio) at 1.000x;
-    // do not add a second competing end-of-frame sleep on top of it.
-    pace_subframe(final_deadline, false);
+    const bool sw_or_non_vsync_pacer = !unlock_all &&
+        (!hw_active || !hw_blocking_vsync);
+    pace_subframe(final_deadline, sw_or_non_vsync_pacer);
 #endif
 }
 

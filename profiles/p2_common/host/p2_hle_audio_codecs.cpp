@@ -760,6 +760,7 @@ bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> ann
         if (codec == nullptr) return false;
         AVCodecContext *ctx = avcodec_alloc_context3(codec);
         if (ctx == nullptr) return false;
+        ctx->thread_count = 2;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             avcodec_free_context(&ctx);
             return false;
@@ -801,9 +802,9 @@ bool decode_mpeg_video_frame(MpegState &state, std::span<const std::uint8_t> ann
             std::memcpy(out.v.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(out.uv_stride),
                 state.avc_frame->data[2] + row * state.avc_frame->linesize[2], static_cast<std::size_t>(out.uv_stride));
         }
-        state.last_decoded_frame = out;
         got = true;
     }
+    if (got) state.last_decoded_frame = out;
     return got;
 }
 
@@ -1335,11 +1336,10 @@ void register_mpeg(HleRegistrar &hle) {
         }
         if (had_unit) {
 #if defined(P2_HAS_FFMPEG)
-            MpegYuvFrame decoded{};
-            if (decode_mpeg_video_frame(*state, state->video_unit->payload, decoded)) {
-                state->ycbcr_buffers[target_buf] = std::move(decoded);
-            } else if (!state->last_decoded_frame.y.empty()) {
-                state->ycbcr_buffers[target_buf] = state->last_decoded_frame;
+            MpegYuvFrame &slot = state->ycbcr_buffers[target_buf];
+            if (!decode_mpeg_video_frame(*state, state->video_unit->payload, slot) &&
+                slot.y.empty() && !state->last_decoded_frame.y.empty()) {
+                slot = state->last_decoded_frame;
             }
 #endif
             ++state->pictures;

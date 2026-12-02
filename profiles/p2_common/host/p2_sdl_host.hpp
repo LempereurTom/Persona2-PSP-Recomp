@@ -69,10 +69,10 @@ private:
     struct DisplaySettings {
         int resolution_index{1}; // 0:480x272, 1:960x544, 2:1280x720, 3:1440x816, 4:1920x1080, 5:2560x1440
         bool fullscreen{false};
-        int scaling_mode{0};   // 0:Aspect Fit, 1:Integer, 2:Stretch
-        int texture_filter{2}; // 0:Nearest, 1:Linear, 2:FSR 1.0 Balanced, 3:FSR 1.0 Ultra Crisp
-        int frame_gen{1};      // 0:Off, 1:Motion Smooth, 2:Blend Smooth
-        int framerate_mode{0}; // 0:30 FPS, 1:60 FPS, 2:120 FPS, 3:Unlocked
+        int scaling_mode{0};   // 0:Aspect Fit, 1:Integer, 2:Stretch, 3:16:9 Fill (Crop)
+        int texture_filter{4}; // 0:Nearest, 1:Linear, 2:FSR 1.0 Balanced, 3:FSR 1.0 Ultra Crisp, 4:FSR 3.0 Temporal
+        int frame_gen{1};      // 0:Off, 1:FSR 3 Motion FG, 2:Blend Smooth
+        int framerate_mode{1}; // 0:30 FPS, 1:60 FPS, 2:120 FPS, 3:Unlocked
         int sim_speed_mode{0}; // 0:1.0x Normal (30 Hz), 1:Unlocked
         bool vsync{true};
         bool show_fps_hud{true};
@@ -85,7 +85,7 @@ private:
         int gpu_backend{1};    // 0:Software (CPU), 1:Direct3D 11 (Hardware), 2:Vulkan (Hardware)
         int internal_scale{3}; // 1..4
         bool hd_textures{true};
-        int xbrz_scale{2};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ, 5:MMPX 2x, 6:Eagle 2x
+        int xbrz_scale{0};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ, 5:MMPX 2x, 6:Eagle 2x
         int shader_preset{2};  // 0..8 (Off, FXAA, Persona Vibrance, CRT, Bloom, Cel Ink, LCD, Warm Film, CAS)
         int audio_quality{1};  // 0:Standard, 1:Hi-Fi Clean (Float + Soft-Limiter)
         int prompt_style{0};   // 0:Auto, 1:PlayStation, 2:Xbox, 3:Nintendo Switch, 4:PSP Classic
@@ -94,7 +94,7 @@ private:
     };
 
     void load_config();
-    void save_config() const;
+    void save_config(bool force_user_save = false) const;
     void apply_window_and_graphics(bool resize_window);
     void ensure_active_gpu_backend();
     void apply_framerate_setting();
@@ -115,6 +115,7 @@ private:
     bool headless_{true};
     bool fullscreen_{false};
     bool log_display_{false};
+    bool skip_auto_save_{false};
     bool settings_open_{false};
     bool eat_game_input_{false};
     int menu_tab_{0}; // 0: Video & Shaders, 1: Speed, Audio & Prompts, 2: Controls

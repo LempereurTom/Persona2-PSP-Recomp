@@ -487,11 +487,13 @@ bool Kernel::pace_to_real_time() {
     const std::int64_t real_us = std::chrono::duration_cast<std::chrono::microseconds>(now - pacing_real_base_).count();
     const std::int64_t virtual_us = static_cast<std::int64_t>(now_us_ - pacing_virtual_base_);
     const std::int64_t ahead_us = virtual_us - real_us;
-    constexpr std::int64_t kMinSleepUs = 500;
+    constexpr std::int64_t kMinSleepUs = 20000;
     constexpr std::int64_t kMaxSleepUs = 100000;
     constexpr std::int64_t kMaxLagUs = 150000;
     if (ahead_us >= kMinSleepUs) {
-        const Clock::time_point wake = now + std::chrono::microseconds(std::min(ahead_us, kMaxSleepUs));
+        // Leave ~8ms slack when trimming virtual lead so DWM VSync Present(1) stays phase-locked at 60.0 FPS.
+        const std::int64_t sleep_us = std::min(ahead_us - 8000, kMaxSleepUs);
+        const Clock::time_point wake = now + std::chrono::microseconds(sleep_us);
         for (;;) {
             const auto cur = Clock::now();
             if (cur >= wake) break;
