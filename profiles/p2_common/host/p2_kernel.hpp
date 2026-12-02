@@ -188,6 +188,10 @@ public:
         real_time_pacing_ = enabled;
         if (!enabled) pacing_started_ = false;
     }
+    using DisplayTickCallback = std::function<std::optional<std::chrono::steady_clock::time_point>()>;
+    void set_display_tick_callback(DisplayTickCallback cb) {
+        display_tick_cb_ = std::move(cb);
+    }
 
     [[nodiscard]] SceUID allocate_uid() noexcept { return next_uid_++; }
     [[nodiscard]] Thread *find_thread(SceUID uid) noexcept;
@@ -288,6 +292,7 @@ private:
     std::uint64_t vblank_count_{};
     bool dispatch_enabled_{true};
     bool interrupts_enabled_{true};
+    DisplayTickCallback display_tick_cb_;
 
     std::map<SceUID, MemoryBlock> blocks_;
     std::vector<FreeRange> free_ranges_;
