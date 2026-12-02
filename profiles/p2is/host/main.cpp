@@ -9,7 +9,7 @@ int main(int argc, char **argv) {
         .ram_mb = 64u,
         .sim_hz = 30u,
         .skip_install_data = true,
-        .discord_app_id = "",
+        .discord_app_id = "1577640882298028225",
         .discord_large_image = "p2is_cover",
     };
     return p2_psp::run_bootstrap(identity, argc, argv);
