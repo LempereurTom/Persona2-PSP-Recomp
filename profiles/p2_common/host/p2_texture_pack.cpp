@@ -264,13 +264,21 @@ void TexturePackManager::initialize(const std::string &game_title) {
     entries_.clear();
     dumped_keys_.clear();
 
-    // Scan <exe_dir>/textures and optional game-ID subfolders (Innocent Sin / Eternal Punishment).
-    scan_directory_root(textures_root_);
-    if (game_title.find("Innocent Sin") != std::string::npos) {
-        scan_directory_root(textures_root_ / "ULUS10584");
-    } else if (game_title.find("Eternal Punishment") != std::string::npos) {
-        scan_directory_root(textures_root_ / "NPJH50581");
-        scan_directory_root(textures_root_ / "ULUS10585");
+    // Scan <exe_dir>/textures and optional user Documents/Persona2/textures (with game-ID subfolders).
+    auto scan_with_subfolders = [this, &game_title](const std::filesystem::path &dir) {
+        scan_directory_root(dir);
+        if (game_title.find("Innocent Sin") != std::string::npos) {
+            scan_directory_root(dir / "ULUS10584");
+        } else if (game_title.find("Eternal Punishment") != std::string::npos) {
+            scan_directory_root(dir / "NPJH50581");
+            scan_directory_root(dir / "ULUS10585");
+        }
+    };
+    scan_with_subfolders(textures_root_);
+    if (const char *user_home = std::getenv("USERPROFILE"); user_home != nullptr && user_home[0] != '\0') {
+        scan_with_subfolders(std::filesystem::path(user_home) / "Documents" / "Persona2" / "textures");
+    } else if (const char *unix_home = std::getenv("HOME"); unix_home != nullptr && unix_home[0] != '\0') {
+        scan_with_subfolders(std::filesystem::path(unix_home) / "Documents" / "Persona2" / "textures");
     }
 
     if (!hash_map_.empty()) {

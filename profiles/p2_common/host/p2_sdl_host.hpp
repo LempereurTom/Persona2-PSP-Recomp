@@ -142,6 +142,7 @@ private:
 
     std::atomic<std::int64_t> last_disc_io_ms_{0};
     std::atomic<std::int64_t> last_active_audio_ms_{0};
+    std::atomic<bool> audio_rings_busy_{false};
 
     psprecomp::GuestMemory *memory_{};
     SDL_Window *window_{};
@@ -177,6 +178,7 @@ private:
         float fade_gain{0.0f};
         float hold_l{0.0f};
         float hold_r{0.0f};
+        std::int64_t last_push_ms{0};
         bool was_active{false};
     };
     static constexpr std::size_t kAudioChannels = 8u;

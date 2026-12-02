@@ -321,13 +321,14 @@ void SdlHost::note_disc_io() noexcept {
 
 bool SdlHost::is_fast_loading() const noexcept {
     if (!settings_.fast_loading || settings_open_) return false;
+    if (audio_rings_busy_.load(std::memory_order_relaxed)) return false;
     const std::int64_t now = steady_now_ms();
-    // Never turbo-pace when active non-silent audio is playing so BGM/dialogue never stutters or crackles.
+    // Never turbo-pace while audio is queued or played recently (keeps fade-ins, BGM, and menus glitch-free).
     const std::int64_t audio_age = now - last_active_audio_ms_.load(std::memory_order_relaxed);
-    if (audio_age >= 0 && audio_age <= 180) return false;
+    if (audio_age >= 0 && audio_age <= 1500) return false;
     const std::int64_t disc_age = now - last_disc_io_ms_.load(std::memory_order_relaxed);
-    if (disc_age >= 0 && disc_age <= 350) return true;
-    return black_frame_streak_ >= 4u;
+    if (disc_age >= 0 && disc_age <= 200) return true;
+    return (active_backend_ == 0) && (black_frame_streak_ >= 6u);
 }
 
 ControllerFamily SdlHost::resolved_prompt_family() const {
@@ -1521,7 +1522,13 @@ void SdlHost::render_overlay(int backend_kind) {
                 case 1: std::snprintf(val_buf, sizeof(val_buf), "< %s >", internal_res_label(settings_.internal_scale)); break;
                 case 2: {
                     const std::size_t cnt = active_backend_ == 2 ? vulkan_gpu_.hd_texture_count() : d3d11_gpu_.hd_texture_count();
-                    std::snprintf(val_buf, sizeof(val_buf), "< %s (%zu) >", settings_.hd_textures ? "On" : "Off", cnt);
+                    if (!settings_.hd_textures) {
+                        std::snprintf(val_buf, sizeof(val_buf), "< Off >");
+                    } else if (cnt > 0u) {
+                        std::snprintf(val_buf, sizeof(val_buf), "< On (Built-in + %zu PNG) >", cnt);
+                    } else {
+                        std::snprintf(val_buf, sizeof(val_buf), "< On (Built-in 2x HD) >");
+                    }
                     break;
                 }
                 case 3: std::snprintf(val_buf, sizeof(val_buf), "< %s >", xbrz_label(settings_.xbrz_scale)); break;
@@ -1775,7 +1782,7 @@ void SdlHost::present_frame(const psprecomp::GuestMemory &memory, std::uint32_t 
                 if ((px & 0x00FFFFFFu) != 0u) { ++non_black; break; }
             }
         }
-        black_frame_streak_ = (non_black == 0u) ? (black_frame_streak_ + 1u) : 0u;
+        black_frame_streak_ = (!hw_active && non_black == 0u) ? (black_frame_streak_ + 1u) : 0u;
         if (!hw_active && (!dump_frame_path_.empty() || log_display_)) {
             maybe_dump_frame(non_black);
         }
@@ -1879,14 +1886,15 @@ void SdlHost::queue_audio(const std::int16_t *pcm_stereo, std::size_t frames) {
 void SdlHost::queue_channel_audio(std::size_t channel, const std::int16_t *pcm_stereo, std::size_t frames) {
     if (audio_stream_ == nullptr || pcm_stereo == nullptr || frames == 0u) return;
     bool has_energy = false;
-    for (std::size_t i = 0; i < frames * 2u; i += 8u) {
-        if (std::abs(static_cast<int>(pcm_stereo[i])) > 24) {
+    for (std::size_t i = 0; i < frames * 2u; i += 4u) {
+        if (pcm_stereo[i] != 0) {
             has_energy = true;
             break;
         }
     }
-    if (has_energy) {
-        last_active_audio_ms_.store(steady_now_ms(), std::memory_order_relaxed);
+    const std::int64_t now_ms = steady_now_ms();
+    if (has_energy || frames >= 1024u) {
+        last_active_audio_ms_.store(now_ms, std::memory_order_relaxed);
     }
 
     const std::size_t ch = channel < kAudioChannels ? channel : 0u;
@@ -1914,6 +1922,8 @@ void SdlHost::queue_channel_audio(std::size_t channel, const std::int16_t *pcm_s
         ring.write_pos = (ring.write_pos + 1u) % AudioRing::kCapacityFrames;
     }
     ring.count += frames;
+    ring.last_push_ms = now_ms;
+    audio_rings_busy_.store(true, std::memory_order_relaxed);
 }
 
 void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
@@ -1926,6 +1936,7 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
     std::size_t remaining = static_cast<std::size_t>((additional_bytes + 7) / 8);
     constexpr std::size_t kChunk = 512u;
     std::array<float, kChunk * 2u> mix{};
+    const std::int64_t now_ms = steady_now_ms();
 
     while (remaining > 0u) {
         const std::size_t chunk = remaining < kChunk ? remaining : kChunk;
@@ -1941,22 +1952,31 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
                 AudioRing &ring = audio_rings_[ch];
                 if (ring.count == 0u && ring.fade_gain <= 0.001f) {
                     ring.was_active = false;
+                    ring.hold_l = 0.0f;
+                    ring.hold_r = 0.0f;
+                    continue;
+                }
+                // Wait once at stream start until ~35ms (1536 frames) is buffered (or push stalled >=35ms)
+                // so BGM/voices absorb OS audio callback jitter cleanly without underrun skips.
+                if (!ring.was_active && ring.count > 0u && ring.count < 1536u &&
+                    (now_ms - ring.last_push_ms) < 35) {
                     continue;
                 }
 
-                // Smooth Adaptive Dynamic Rate Control keeps buffer depth away from both underrun and overflow.
-                double step = 1.0;
-                if (ring.count < 1200u) step = 0.985;
-                else if (ring.count > 10000u) step = 1.022;
-                else if (ring.count > 6000u) step = 1.008;
+                // Never under-clock (step < 1.0) during normal playback; gently trim only if buffered latency grows high.
+                const double step = (ring.count > 12000u) ? 1.015 : 1.0;
 
                 for (std::size_t i = 0u; i < chunk; ++i) {
                     if (ring.count == 0u) {
-                        // Ramp gently down across ~3ms if stream empties so zero discontinuity pops occur.
-                        ring.fade_gain = std::max(0.0f, ring.fade_gain - (1.0f / 128.0f));
-                        mix[i * 2u] += ring.hold_l * ring.fade_gain;
-                        mix[i * 2u + 1u] += ring.hold_r * ring.fade_gain;
-                        ring.was_active = false;
+                        ring.fade_gain = std::max(0.0f, ring.fade_gain - (1.0f / 64.0f));
+                        if (ring.fade_gain > 0.0f) {
+                            mix[i * 2u] += ring.hold_l * ring.fade_gain;
+                            mix[i * 2u + 1u] += ring.hold_r * ring.fade_gain;
+                        } else {
+                            ring.hold_l = 0.0f;
+                            ring.hold_r = 0.0f;
+                            ring.was_active = false;
+                        }
                         continue;
                     }
 
@@ -1965,7 +1985,7 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
                         ring.frac_pos = 0.0;
                     }
                     if (ring.fade_gain < 1.0f) {
-                        ring.fade_gain = std::min(1.0f, ring.fade_gain + (1.0f / 96.0f));
+                        ring.fade_gain = std::min(1.0f, ring.fade_gain + (1.0f / 64.0f));
                     }
 
                     const std::size_t src0 = (ring.read_pos % AudioRing::kCapacityFrames) * 2u;
@@ -1993,6 +2013,14 @@ void SdlHost::mix_audio_stream(SDL_AudioStream *stream, int additional_bytes) {
                     }
                 }
             }
+            bool any_busy = false;
+            for (const auto &r : audio_rings_) {
+                if (r.count > 0u) {
+                    any_busy = true;
+                    break;
+                }
+            }
+            audio_rings_busy_.store(any_busy, std::memory_order_relaxed);
         }
 
         for (std::size_t i = 0u; i < chunk; ++i) {

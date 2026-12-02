@@ -9,9 +9,9 @@ namespace p2_psp::gpu {
 namespace {
 
 constexpr float kLuminanceWeight = 1.0f;
-constexpr float kEqualColorTol = 30.0f;
-constexpr float kDominantDirThreshold = 3.6f;
-constexpr float kSteepDirThreshold = 2.2f;
+constexpr float kEqualColorTol = 16.0f;
+constexpr float kDominantDirThreshold = 2.6f;
+constexpr float kSteepDirThreshold = 2.0f;
 
 enum BlendDir : std::uint8_t {
     kBlendNone = 0,
@@ -436,6 +436,91 @@ void upscale_eagle_2x(const std::uint32_t *src, int width, int height, std::vect
             dst[r0 + 1u] = p10;
             dst[r1] = p01;
             dst[r1 + 1u] = p11;
+        }
+    }
+}
+
+void upscale_hd_detail_2x(const std::uint32_t *src, int width, int height, std::vector<std::uint32_t> &dst) {
+    if (src == nullptr || width <= 0 || height <= 0) {
+        dst.clear();
+        return;
+    }
+    const int out_w = width * 2;
+    const int out_h = height * 2;
+    dst.resize(static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h));
+
+    const auto at = [&](int x, int y) noexcept -> std::uint32_t {
+        x = std::clamp(x, 0, width - 1);
+        y = std::clamp(y, 0, height - 1);
+        return src[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)];
+    };
+
+    const auto catmull = [](float v0, float v1, float v2, float v3, float t) noexcept -> float {
+        const float c0 = v1;
+        const float c1 = 0.5f * (v2 - v0);
+        const float c2 = v0 - 2.5f * v1 + 2.0f * v2 - 0.5f * v3;
+        const float c3 = 0.5f * (v3 - v0) + 1.5f * (v1 - v2);
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    };
+
+    // Pass 1: Smooth Catmull-Rom 2x bicubic upsample + subtle contrast sharpening.
+    for (int dy = 0; dy < out_h; ++dy) {
+        const float sy_f = (static_cast<float>(dy) + 0.5f) * 0.5f - 0.5f;
+        const int sy = static_cast<int>(std::floor(sy_f));
+        const float ty = sy_f - static_cast<float>(sy);
+        for (int dx = 0; dx < out_w; ++dx) {
+            const float sx_f = (static_cast<float>(dx) + 0.5f) * 0.5f - 0.5f;
+            const int sx = static_cast<int>(std::floor(sx_f));
+            const float tx = sx_f - static_cast<float>(sx);
+
+            std::array<float, 4> rows[4]{};
+            for (int ry = 0; ry < 4; ++ry) {
+                const int yy = sy + ry - 1;
+                const std::uint32_t p0 = at(sx - 1, yy);
+                const std::uint32_t p1 = at(sx + 0, yy);
+                const std::uint32_t p2 = at(sx + 1, yy);
+                const std::uint32_t p3 = at(sx + 2, yy);
+                rows[ry][0] = catmull(static_cast<float>(p0 & 0xFFu), static_cast<float>(p1 & 0xFFu),
+                    static_cast<float>(p2 & 0xFFu), static_cast<float>(p3 & 0xFFu), tx);
+                rows[ry][1] = catmull(static_cast<float>((p0 >> 8u) & 0xFFu), static_cast<float>((p1 >> 8u) & 0xFFu),
+                    static_cast<float>((p2 >> 8u) & 0xFFu), static_cast<float>((p3 >> 8u) & 0xFFu), tx);
+                rows[ry][2] = catmull(static_cast<float>((p0 >> 16u) & 0xFFu), static_cast<float>((p1 >> 16u) & 0xFFu),
+                    static_cast<float>((p2 >> 16u) & 0xFFu), static_cast<float>((p3 >> 16u) & 0xFFu), tx);
+                rows[ry][3] = catmull(static_cast<float>((p0 >> 24u) & 0xFFu), static_cast<float>((p1 >> 24u) & 0xFFu),
+                    static_cast<float>((p2 >> 24u) & 0xFFu), static_cast<float>((p3 >> 24u) & 0xFFu), tx);
+            }
+
+            const std::uint32_t r = static_cast<std::uint32_t>(std::clamp(std::lrintf(catmull(rows[0][0], rows[1][0], rows[2][0], rows[3][0], ty)), 0L, 255L));
+            const std::uint32_t g = static_cast<std::uint32_t>(std::clamp(std::lrintf(catmull(rows[0][1], rows[1][1], rows[2][1], rows[3][1], ty)), 0L, 255L));
+            const std::uint32_t b = static_cast<std::uint32_t>(std::clamp(std::lrintf(catmull(rows[0][2], rows[1][2], rows[2][2], rows[3][2], ty)), 0L, 255L));
+            const std::uint32_t a = static_cast<std::uint32_t>(std::clamp(std::lrintf(catmull(rows[0][3], rows[1][3], rows[2][3], rows[3][3], ty)), 0L, 255L));
+
+            dst[static_cast<std::size_t>(dy) * static_cast<std::size_t>(out_w) + static_cast<std::size_t>(dx)] =
+                r | (g << 8u) | (b << 16u) | (a << 24u);
+        }
+    }
+
+    // Pass 2: Edge-clamped CAS micro-sharpen so brick/cloth/wood details pop without ringing.
+    std::vector<std::uint32_t> tmp = dst;
+    for (int y = 1; y < out_h - 1; ++y) {
+        for (int x = 1; x < out_w - 1; ++x) {
+            const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(out_w) + static_cast<std::size_t>(x);
+            const std::uint32_t c = tmp[idx];
+            const std::uint32_t n = tmp[idx - static_cast<std::size_t>(out_w)];
+            const std::uint32_t s = tmp[idx + static_cast<std::size_t>(out_w)];
+            const std::uint32_t w = tmp[idx - 1u];
+            const std::uint32_t e = tmp[idx + 1u];
+            const auto sharp_chan = [](int vc, int vn, int vs, int vw, int ve) noexcept -> std::uint32_t {
+                const int lo = std::min({vc, vn, vs, vw, ve});
+                const int hi = std::max({vc, vn, vs, vw, ve});
+                const int avg = (vn + vs + vw + ve) / 4;
+                const int out = vc + ((vc - avg) * 3) / 4;
+                return static_cast<std::uint32_t>(std::clamp(out, lo, hi));
+            };
+            const std::uint32_t r = sharp_chan(c & 0xFFu, n & 0xFFu, s & 0xFFu, w & 0xFFu, e & 0xFFu);
+            const std::uint32_t g = sharp_chan((c >> 8u) & 0xFFu, (n >> 8u) & 0xFFu, (s >> 8u) & 0xFFu, (w >> 8u) & 0xFFu, (e >> 8u) & 0xFFu);
+            const std::uint32_t b = sharp_chan((c >> 16u) & 0xFFu, (n >> 16u) & 0xFFu, (s >> 16u) & 0xFFu, (w >> 16u) & 0xFFu, (e >> 16u) & 0xFFu);
+            dst[idx] = r | (g << 8u) | (b << 16u) | (c & 0xFF000000u);
         }
     }
 }

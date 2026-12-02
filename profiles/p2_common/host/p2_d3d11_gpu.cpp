@@ -724,11 +724,13 @@ struct D3D11GpuBackend::Impl {
             has_hd = pack.lookup_or_queue(memory, tex, nullptr, hd_img, pack_id);
         }
 
-        const int active_xbrz = (cfg.xbrz_scale >= 2 && !has_hd && tex.width <= 512u && tex.height <= 512u &&
-                                 (tex.address < 0x04000000u || tex.address >= 0x04200000u))
-            ? cfg.xbrz_scale
-            : 0;
+        const std::uint32_t norm_addr = tex.address & 0x1FFFFFFFu;
+        const bool is_render_target = (targets.find(norm_addr) != targets.end());
+        const bool eligible_2d = !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
+        const int active_xbrz = (cfg.xbrz_scale >= 2 && eligible_2d) ? cfg.xbrz_scale : 0;
+        const bool active_hd_detail = (cfg.hd_textures && active_xbrz == 0 && eligible_2d);
         const std::uint64_t cache_key = base_key ^ (static_cast<std::uint64_t>(active_xbrz) << 58u) ^
+                                        (static_cast<std::uint64_t>(active_hd_detail ? 1u : 0u) << 57u) ^
                                         (static_cast<std::uint64_t>(cfg.prompt_style) << 54u) ^
                                         (pack_id * 0x9E3779B97F4A7C15ull);
         ++draw_serial;
@@ -752,6 +754,11 @@ struct D3D11GpuBackend::Impl {
                 static_cast<PromptStyle>(std::clamp(cfg.prompt_style, 0, 3)));
             if (active_xbrz >= 2) {
                 upscale_texture_2d(raw_rgba.data(), tex.width, tex.height, active_xbrz, xbrz_scratch, upload_w, upload_h);
+                upload_ptr = xbrz_scratch.data();
+            } else if (active_hd_detail) {
+                upscale_hd_detail_2x(raw_rgba.data(), tex.width, tex.height, xbrz_scratch);
+                upload_w = tex.width * 2;
+                upload_h = tex.height * 2;
                 upload_ptr = xbrz_scratch.data();
             } else {
                 upload_ptr = raw_rgba.data();
