@@ -4,6 +4,15 @@
 #if defined(P2_HAS_SDL3)
 #include <SDL3/SDL.h>
 #endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -425,6 +434,16 @@ bool SdlHost::initialize(const std::string &title, double target_hz, psprecomp::
         input_.initialize(true);
         return false;
     }
+#if defined(_WIN32)
+    if (HWND hwnd = static_cast<HWND>(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
+        const HINSTANCE hinst = GetModuleHandleW(nullptr);
+        if (HICON big_ico = LoadIconW(hinst, MAKEINTRESOURCEW(1))) {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big_ico));
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(big_ico));
+        }
+    }
+#endif
 
     renderer_ = SDL_CreateRenderer(window_, nullptr);
     if (renderer_ != nullptr) {

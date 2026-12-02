@@ -1,6 +1,12 @@
 # Persona 2: Innocent Sin & Eternal Punishment — PSP Static Recompilation (Windows PC Port)
 
-A native Windows PC port of **Persona 2: Innocent Sin (`ULUS-10584`)** (with scaffolding for **Persona 2: Eternal Punishment (`NPJH-50581`)**) built through ahead-of-time PSP static recompilation (`psp_recomp`), a custom HLE PSP kernel/media/GE runtime, and an SDL3 host frontend. The game's MIPS binary is translated into C++, compiled natively for Windows, and linked against our PSP system/graphics/audio host runtime — without using an emulator CPU interpreter or JIT.
+<p align="center">
+  <img src="docs/images/p2is_cover.jpg" alt="Persona 2: Innocent Sin" width="280" />
+  &nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="docs/images/p2ep_cover.jpg" alt="Persona 2: Eternal Punishment" width="280" />
+</p>
+
+A native Windows PC port of the **Persona 2 Duology** — **Persona 2: Innocent Sin (`ULUS-10584`)** and **Persona 2: Eternal Punishment (`NPJH-50581`, with English translation patch support)** — built through ahead-of-time PSP static recompilation (`psp_recomp`), a custom HLE PSP kernel/media/GE runtime, native Discord Rich Presence, and an SDL3 host frontend. Each game's MIPS binary is translated into C++, compiled natively for Windows, and linked against our PSP system/graphics/audio host runtime — without using an emulator CPU interpreter or JIT.
 
 > **No game assets are included in this repository.** You must supply a legally obtained PSP dump of *Persona 2: Innocent Sin* (`ULUS-10584`) or *Persona 2: Eternal Punishment* (`NPJH-50581`) to extract, generate, and play.
 
@@ -9,9 +15,10 @@ A native Windows PC port of **Persona 2: Innocent Sin (`ULUS-10584`)** (with sca
 ## Key Features (Windows Port)
 
 ### Playability & Optimization
-- **Ahead-of-Time Static Recompilation (`p2is`):** `10,610` functions (`871,674` block entries) compiled natively with targeted hot-unit `-O2` + `-Og` across the remaining AOT corpus (`214` units) and `-O3` host code.
+- **Ahead-of-Time Static Recompilation (`p2is` & `p2ep`):** Native C++ AOT compilation (`214` units / `10,610` functions for *Innocent Sin*; `237` units / `12,418` functions for *Eternal Punishment*) with targeted hot-unit `-O2` + `-Og` optimization and `-O3` host code.
 - **Template-Specialized Software GPU:** Direct target-surface caching and compile-time specialized pixel/sprite/triangle paths in `profiles/p2_common/host/p2_soft_gpu.{hpp,cpp}`.
 - **Native Audio Engine:** 8-channel summing mixer in SDL3 (`p2_sdl_host.cpp`) combining **FFmpeg ATRAC3 / ATRAC3+ (`sceAtrac`)** BGM streams with **`sceSasCore`** SFX and voice synthesis.
+- **Discord Rich Presence & Native Game Metadata:** Automatic Discord Desktop IPC detection (`p2_discord_rpc.cpp`), embedded Windows icons & version info (`p2is.rc` / `p2ep.rc`), and an in-game `Discord RPC` toggle.
 - **Standalone Clean-`PATH` Distribution:** Copies all required SDL3, FFmpeg, and MinGW/UCRT64 runtime DLLs directly beside `p2is.exe` / `p2ep.exe`.
 
 ### Frame Generation, Upscaling & Simulation Pacing
