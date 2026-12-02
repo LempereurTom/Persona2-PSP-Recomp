@@ -18,6 +18,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $AnalysisDir = Join-Path $ProfileDir "analysis"
 $GeneratedDir = Join-Path $ProfileDir "generated"
 New-Item -ItemType Directory -Force -Path $AnalysisDir, $GeneratedDir | Out-Null
+Remove-Item -LiteralPath (Join-Path $GeneratedDir "launcher-build-inputs.txt") -ErrorAction SilentlyContinue
 
 $Analyzer = Join-Path $BuildDir "psp_analyze.exe"
 $Recomp = Join-Path $BuildDir "psp_recomp.exe"

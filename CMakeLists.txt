@@ -150,10 +150,13 @@ option(PSPRECOMP_BUILD_RECOMPILER_GUI "Build Persona 2 Windows GUI Recompiler & 
 if(WIN32 AND PSPRECOMP_BUILD_RECOMPILER_GUI AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/profiles/p2_common/tools/p2_recompiler_gui.cpp")
     add_executable(Persona2Recompiler WIN32
         profiles/p2_common/tools/p2_recompiler_gui.cpp
+        profiles/p2_common/tools/p2_recompiler.rc
+        profiles/mhp3rd/host/save_data/param_sfo.cpp
         profiles/p2_common/host/p2_iso.cpp)
     target_include_directories(Persona2Recompiler PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/profiles/p2_common/host)
+        ${CMAKE_CURRENT_SOURCE_DIR}/profiles/p2_common/host
+        ${CMAKE_CURRENT_SOURCE_DIR}/profiles/mhp3rd/host)
     target_link_libraries(Persona2Recompiler PRIVATE
         psprecomp_core
         comctl32 comdlg32 shell32 dwmapi uxtheme gdi32 user32 advapi32 ole32)

@@ -21,6 +21,7 @@
 
 #include "p2_iso.hpp"
 #include "psprecomp/sha256.hpp"
+#include "save_data/param_sfo.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -87,6 +89,7 @@ enum ControlId : int {
     kIdProgress = 1021,
     kIdLblStage = 1022,
     kIdEditLog = 1023,
+    kIdBtnImportSaves = 1024,
 };
 
 constexpr UINT kMsgAppendLog = WM_APP + 1;
@@ -219,13 +222,71 @@ bool parse_param_sfo(const std::vector<std::uint8_t> &data, std::string &disc_id
     return !disc_id.empty() || !title.empty();
 }
 
-std::string normalize_id(std::string s) {
+std::string normalize_id(std::string_view s) {
     std::string out;
+    out.reserve(s.size());
     for (char c : s) {
         if (c == '-' || c == ' ') continue;
         out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
     }
     return out;
+}
+
+std::string_view profile_for_disc_id(std::string_view id) {
+    const std::string norm = normalize_id(id);
+    if (norm == "ULUS10584" || norm == "ULES01557" || norm == "NPJH50329" || norm == "ULJM05759") return "p2is";
+    if (norm == "NPJH50581" || norm == "ULJM06081") return "p2ep";
+    return {};
+}
+
+struct SaveImportResult {
+    unsigned copied{};
+    unsigned existing{};
+};
+
+SaveImportResult import_psp_saves(fs::path source, const fs::path &destination, std::string_view profile) {
+    if (fs::is_directory(source / "PSP" / "SAVEDATA")) source /= fs::path("PSP") / "SAVEDATA";
+    else if (fs::is_directory(source / "SAVEDATA")) source /= "SAVEDATA";
+    const char *data_name = profile == "p2is" ? "P2PTUMI.SAV" : "P2PBATU.SAV";
+    std::vector<fs::path> folders;
+    if (fs::is_regular_file(source / "PARAM.SFO")) folders.push_back(source);
+    else for (const auto &entry : fs::directory_iterator(source)) folders.push_back(entry.path());
+    fs::create_directories(destination);
+    SaveImportResult result;
+    for (const auto &folder : folders) {
+        const auto name = wide_to_utf8(folder.filename().wstring());
+        if (name.size() < 9 || profile_for_disc_id(name.substr(0, 9)) != profile ||
+            name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos ||
+            !fs::is_directory(folder) || fs::is_symlink(folder)) continue;
+        const auto metadata = folder / "PARAM.SFO";
+        const auto data = folder / data_name;
+        if (!fs::is_regular_file(metadata) || fs::is_symlink(metadata) || fs::file_size(metadata) > 65536 ||
+            !fs::is_regular_file(data) || fs::is_symlink(data)) continue;
+        std::ifstream input(metadata, std::ios::binary);
+        const std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(input), {});
+        const auto sfo = mhp3rd::savedata::ParamSfo::parse(bytes);
+        if (!sfo || sfo->string("SAVEDATA_DIRECTORY").value_or(name) != name) continue;
+        const auto target = destination / folder.filename();
+        if (fs::exists(target) || fs::is_symlink(target)) {
+            ++result.existing;
+            continue;
+        }
+        const auto staged = destination / (".p2-import-" + std::to_string(GetCurrentProcessId()) + "-" + name);
+        if (!fs::create_directory(staged)) throw std::runtime_error("Could not create a staging folder for " + name);
+        try {
+            for (const auto &entry : fs::directory_iterator(folder)) {
+                if (entry.is_regular_file() && !entry.is_symlink() && entry.path().filename() != ".p2_meta.txt")
+                    fs::copy_file(entry.path(), staged / entry.path().filename());
+            }
+            fs::rename(staged, target);
+        } catch (...) {
+            std::error_code error;
+            fs::remove_all(staged, error);
+            throw;
+        }
+        ++result.copied;
+    }
+    return result;
 }
 
 IsoMetadata inspect_dump_file(const fs::path &dump_path) {
@@ -264,18 +325,13 @@ IsoMetadata inspect_dump_file(const fs::path &dump_path) {
         std::uint8_t eb_hdr[4]{};
         iso.read(static_cast<std::uint64_t>(eboot_entry->lba) * p2_psp::IsoImage::kSectorSize, eb_hdr);
         meta.encrypted_eboot = !(eb_hdr[0] == 0x7Fu && eb_hdr[1] == 'E' && eb_hdr[2] == 'L' && eb_hdr[3] == 'F');
-        meta.valid = true;
-
-        const std::string norm = normalize_id(meta.disc_id);
-        if (norm == "ULUS10584" || norm == "ULES01511" || norm == "NPJH50393" || norm == "ULJM05759") {
-            meta.suggested_profile = "p2is";
-        } else if (norm == "NPJH50581" || norm == "ULJM06081") {
-            meta.suggested_profile = "p2ep";
-        }
+        meta.suggested_profile = profile_for_disc_id(meta.disc_id);
+        meta.valid = !meta.suggested_profile.empty();
 
         std::ostringstream oss;
         oss << "Detected: " << (meta.disc_id.empty() ? "UNKNOWN" : meta.disc_id);
         if (!meta.title.empty()) oss << "  |  " << meta.title;
+        if (!meta.valid) oss << "  [Unsupported disc ID]";
         oss << (meta.encrypted_eboot ? "  [EBOOT.BIN encrypted: ~PSP]" : "  [EBOOT.BIN plaintext ELF]");
         meta.message = oss.str();
     } catch (const std::exception &ex) {
@@ -406,6 +462,7 @@ std::wstring build_child_path_env(const ToolchainInfo &tc) {
     if (!tc.ninja_exe.empty()) append_dir(tc.ninja_exe.parent_path());
     if (!tc.ccache_exe.empty()) append_dir(tc.ccache_exe.parent_path());
     if (!tc.pspdecrypt_exe.empty()) append_dir(tc.pspdecrypt_exe.parent_path());
+    append_dir(tc.exe_dir / "tools");
     if (!tc.ucrt64_prefix.empty()) append_dir(tc.ucrt64_prefix / "bin");
     const std::wstring cur = get_env_w(L"PATH");
     if (!cur.empty()) {
@@ -446,6 +503,7 @@ struct AppState {
     HWND b_launch{};
     HWND b_open_out{};
     HWND b_tools_help{};
+    HWND b_import_saves{};
     HWND p_bar{};
     HWND l_stage{};
     HWND e_log{};
@@ -536,6 +594,7 @@ void refresh_ui_state() {
     const fs::path built = built_game_exe_path(g_app.tc, selected_profile());
     EnableWindow(g_app.b_launch, !busy && is_file_ok(built));
     EnableWindow(g_app.b_open_out, !g_app.tc.source_root.empty());
+    EnableWindow(g_app.b_import_saves, !busy && !g_app.tc.source_root.empty());
     (void)dump_p;
 }
 
@@ -547,6 +606,7 @@ void refresh_buttons_only() {
     EnableWindow(g_app.b_cancel, busy);
     EnableWindow(g_app.b_launch, !busy && is_file_ok(built));
     EnableWindow(g_app.b_open_out, !g_app.tc.source_root.empty());
+    EnableWindow(g_app.b_import_saves, !busy && !g_app.tc.source_root.empty());
 }
 
 void inspect_current_dump_and_update() {
@@ -672,6 +732,11 @@ bool write_bytes(const fs::path &dst, const std::vector<std::uint8_t> &bytes) {
 
 bool prepare_game_workspace(const fs::path &dump_path, const std::string &profile, const ToolchainInfo &tc,
                             const std::wstring &child_path_env) {
+    const auto metadata = inspect_dump_file(dump_path);
+    if (!metadata.valid || (!metadata.is_elf && metadata.suggested_profile != profile)) {
+        post_log("error: The dump does not match the selected profile. " + metadata.message);
+        return false;
+    }
     const fs::path game_dir = tc.source_root / "profiles" / profile / "game";
     const fs::path sysdir = game_dir / "PSP_GAME" / "SYSDIR";
     const fs::path ms0_savedata = game_dir / "ms0" / "PSP" / "SAVEDATA";
@@ -686,6 +751,8 @@ bool prepare_game_workspace(const fs::path &dump_path, const std::string &profil
     in.read(reinterpret_cast<char *>(magic), 4);
     in.close();
     if (magic[0] == 0x7Fu && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') {
+        if (fs::equivalent(dump_path, eboot_elf, ec)) return true;
+        ec.clear();
         fs::copy_file(dump_path, eboot_elf, fs::copy_options::overwrite_existing, ec);
         if (ec) {
             post_log("error: failed copying ELF: " + ec.message());
@@ -699,7 +766,7 @@ bool prepare_game_workspace(const fs::path &dump_path, const std::string &profil
     if (const auto sfo = iso.find("PSP_GAME/PARAM.SFO"); sfo && !sfo->directory) {
         std::vector<std::uint8_t> buf(sfo->size);
         iso.read(static_cast<std::uint64_t>(sfo->lba) * p2_psp::IsoImage::kSectorSize, buf);
-        write_bytes(game_dir / "PSP_GAME" / "PARAM.SFO", buf);
+        if (!write_bytes(game_dir / "PSP_GAME" / "PARAM.SFO", buf)) return false;
         std::string disc_id, title;
         if (parse_param_sfo(buf, disc_id, title)) {
             post_log("PARAM.SFO: DISC_ID=" + disc_id + " | TITLE=" + title);
@@ -711,7 +778,7 @@ bool prepare_game_workspace(const fs::path &dump_path, const std::string &profil
         if (const auto e = iso.find(iso_p); e && !e->directory && e->size > 0) {
             std::vector<std::uint8_t> buf(e->size);
             iso.read(static_cast<std::uint64_t>(e->lba) * p2_psp::IsoImage::kSectorSize, buf);
-            write_bytes(sysdir / fname, buf);
+            if (!write_bytes(sysdir / fname, buf)) return false;
         }
     }
 
@@ -728,6 +795,10 @@ bool prepare_game_workspace(const fs::path &dump_path, const std::string &profil
     ebin_in.close();
     if (eb_magic[0] == 0x7Fu && eb_magic[1] == 'E' && eb_magic[2] == 'L' && eb_magic[3] == 'F') {
         fs::copy_file(eboot_bin, eboot_elf, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            post_log("error: failed copying plaintext EBOOT: " + ec.message());
+            return false;
+        }
         post_log("EBOOT.BIN is plaintext ELF -> copied to EBOOT.ELF");
     } else {
         if (!is_file_ok(tc.pspdecrypt_exe)) {
@@ -749,17 +820,23 @@ bool prepare_game_workspace(const fs::path &dump_path, const std::string &profil
     if (fs::equivalent(dump_path, disc_dst, ec)) {
         post_log("disc.iso already linked in game workspace.");
     } else {
-        fs::remove(disc_dst, ec);
-        if (!CreateHardLinkW(disc_dst.wstring().c_str(), dump_path.wstring().c_str(), nullptr)) {
-            post_log("Copying ISO image into game/disc.iso (first time only)...");
-            fs::copy_file(dump_path, disc_dst, fs::copy_options::overwrite_existing, ec);
+        const auto staged = game_dir / ("disc.iso.tmp-" + std::to_string(GetCurrentProcessId()));
+        if (!CreateHardLinkW(staged.c_str(), dump_path.c_str(), nullptr)) {
+            post_log("Staging a copy of the selected ISO...");
+            fs::copy_file(dump_path, staged, fs::copy_options::none, ec);
             if (ec) {
                 post_log("error: failed placing disc.iso: " + ec.message());
                 return false;
             }
-        } else {
-            post_log("Hardlinked disc.iso into game workspace (zero extra disk space).");
         }
+        if (!MoveFileExW(staged.c_str(), disc_dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            const DWORD error = GetLastError();
+            fs::remove(staged, ec);
+            post_log("error: could not replace disc.iso (Windows error " + std::to_string(error) +
+                "). Close the game before changing editions.");
+            return false;
+        }
+        post_log("Selected ISO installed in the game workspace.");
     }
     return true;
 }
@@ -857,9 +934,18 @@ void run_build_worker(std::string profile, fs::path dump_path, fs::path dec_path
         fs::create_directories(gen_dir, ec);
 
         const fs::path reg_cpp = gen_dir / "generated_registry.cpp";
-        if (force_regen || !is_file_ok(reg_cpp)) {
+        const fs::path stamp = gen_dir / "launcher-build-inputs.txt";
+        const fs::path recomp = build_dir / "psp_recomp.exe";
+        const auto elf_hash = sha256_file_hex(elf_path);
+        const auto recompiler_hash = sha256_file_hex(recomp);
+        if (elf_hash.empty() || recompiler_hash.empty()) throw std::runtime_error("Could not hash the build inputs.");
+        const auto inputs = elf_hash + "\n" + recompiler_hash;
+        std::ifstream previous(stamp, std::ios::binary);
+        const std::string saved_inputs(std::istreambuf_iterator<char>(previous), {});
+        previous.close();
+        if (force_regen || !is_file_ok(reg_cpp) || saved_inputs != inputs) {
+            fs::remove(stamp);
             const fs::path analyzer = build_dir / "psp_analyze.exe";
-            const fs::path recomp = build_dir / "psp_recomp.exe";
             const std::wstring ana_cmd = L"\"" + analyzer.wstring() + L"\" \"" + elf_path.wstring() + L"\" \"" +
                                          (ana_dir / "report.json").wstring() + L"\"";
             if (run_process_capture(ana_cmd, tc.source_root, child_path, 32, 0, "[3/5] Analyzing ELF") != 0) {
@@ -877,8 +963,10 @@ void run_build_worker(std::string profile, fs::path dump_path, fs::path dec_path
                 PostMessageW(g_app.hwnd, kMsgBuildFinished, 0, 0);
                 return;
             }
+            std::ofstream stamp_file(stamp, std::ios::binary | std::ios::trunc);
+            if (!(stamp_file << inputs)) throw std::runtime_error("Could not record the build inputs.");
         } else {
-            post_log("Reusing existing generated AOT C++ units (Force Re-generate unchecked).");
+            post_log("Reusing generated AOT C++ for this ELF and recompiler.");
         }
         if (g_app.cancel_requested.load()) throw std::runtime_error("Cancelled by user.");
 
@@ -1012,8 +1100,10 @@ void create_ui(HWND hwnd) {
 
     // Card 1: Profile & Game Dump Selection
     make(L"STATIC", L"1. Select Persona 2 Profile & Owned Legal Dump (.iso / EBOOT.ELF)", SS_LEFT, 32, 92, 600, 22, 0, g_app.font_sub);
-    g_app.r_p2is = make(L"BUTTON", L"Persona 2: Innocent Sin (ULUS-10584)", BS_AUTORADIOBUTTON | WS_GROUP, 32, 120, 290, 24, kIdRadioP2Is);
-    g_app.r_p2ep = make(L"BUTTON", L"Persona 2: Eternal Punishment (NPJH-50581)", BS_AUTORADIOBUTTON, 340, 120, 320, 24, kIdRadioP2Ep);
+    g_app.r_p2is = make(L"BUTTON", L"Persona 2: Innocent Sin", BS_AUTORADIOBUTTON | WS_GROUP, 32, 120, 255, 24, kIdRadioP2Is);
+    g_app.r_p2ep = make(L"BUTTON", L"Persona 2: Eternal Punishment", BS_AUTORADIOBUTTON, 300, 120, 288, 24, kIdRadioP2Ep);
+    g_app.b_import_saves = make(L"BUTTON", L"Import PSP Saves", BS_OWNERDRAW | WS_GROUP | WS_TABSTOP,
+        708, 116, 178, 30, kIdBtnImportSaves);
     SetWindowTheme(g_app.r_p2is, L"", L"");
     SetWindowTheme(g_app.r_p2ep, L"", L"");
     SendMessageW(g_app.r_p2is, BM_SETCHECK, BST_CHECKED, 0);
@@ -1228,6 +1318,25 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        if (id == kIdBtnImportSaves && !g_app.building.load() && !g_app.tc.source_root.empty()) {
+            const auto source = open_folder_dialog(hwnd, L"Select a PSP save slot, SAVEDATA folder, or memory stick");
+            if (!source.empty()) {
+                try {
+                    const auto profile = selected_profile();
+                    const auto destination = g_app.tc.source_root / "profiles" / profile / "game" / "ms0" / "PSP" / "SAVEDATA";
+                    const auto result = import_psp_saves(source, destination, profile);
+                    if (result.copied == 0 && result.existing == 0) {
+                        post_log("No matching PSP save folders for the selected game.");
+                    } else {
+                        post_log("Imported " + std::to_string(result.copied) + " PSP save folder(s); skipped " +
+                                 std::to_string(result.existing) + " occupied slot(s).");
+                    }
+                } catch (const std::exception &error) {
+                    post_log(std::string("PSP save import failed: ") + error.what());
+                }
+            }
+            return 0;
+        }
         if (id == kIdBtnBuild) {
             if (g_app.building.load()) return 0;
             refresh_ui_state();
@@ -1276,7 +1385,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 L"   pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-ffmpeg mingw-w64-ucrt-x86_64-SDL3 mingw-w64-ucrt-x86_64-ccache\n\n"
                 L"2. pspdecrypt.exe (only needed if your ISO's EBOOT.BIN is encrypted ~PSP):\n"
                 L"   Place pspdecrypt.exe next to this tool, in tools\\pspdecrypt.exe, or browse to it above.\n\n"
-                L"Tip: Plaintext EBOOT.ELF files decrypt automatically without pspdecrypt.",
+                L"3. Optional graphics tools on PATH: glslangValidator enables Vulkan; add spirv-cross and dxc for Direct3D 12.\n\n"
+                L"Use Import PSP Saves with the game closed. The bundled source guide covers the Innocent Sin undub.",
                 L"Persona 2 Recompiler - Tool Setup Guide", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
@@ -1354,6 +1464,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv != nullptr && argc > 1) {
         const std::wstring arg1 = argv[1];
+        if (arg1 == L"--version") {
+            attach_parent_console_if_cli();
+            std::cout << "Persona2Recompiler v1.1\n";
+            LocalFree(argv);
+            return 0;
+        }
         if (arg1 == L"--check-tools") {
             attach_parent_console_if_cli();
             const ToolchainInfo tc = discover_toolchain();
@@ -1378,12 +1494,34 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
             LocalFree(argv);
             return meta.valid ? 0 : 1;
         }
+        if (arg1 == L"--import-psp-saves" && argc == 4) {
+            attach_parent_console_if_cli();
+            const auto profile = wide_to_utf8(argv[2]);
+            const fs::path source(argv[3]);
+            LocalFree(argv);
+            if (profile != "p2is" && profile != "p2ep") return 1;
+            try {
+                const auto tc = discover_toolchain();
+                if (tc.source_root.empty()) throw std::runtime_error("Could not find the bundled source tree.");
+                const auto destination = tc.source_root / "profiles" / profile / "game" / "ms0" / "PSP" / "SAVEDATA";
+                const auto result = import_psp_saves(source, destination, profile);
+                std::cout << "copied=" << result.copied << " skipped=" << result.existing << '\n';
+                return result.copied || result.existing ? 0 : 1;
+            } catch (const std::exception &error) {
+                std::cerr << "PSP save import failed: " << error.what() << '\n';
+                return 1;
+            }
+        }
         if (arg1 == L"--smoke-ui") {
             smoke_ui = true;
         }
         if (arg1 == L"--cli-build" && argc > 3) {
             attach_parent_console_if_cli();
             const std::string prof = wide_to_utf8(argv[2]);
+            if (prof != "p2is" && prof != "p2ep") {
+                LocalFree(argv);
+                return 1;
+            }
             const fs::path dump_p(argv[3]);
             int opt_idx = 0;
             if (argc > 4 && std::wstring(argv[4]) == L"opt0") opt_idx = 1;
@@ -1418,7 +1556,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show_cmd) {
     const int sh = GetSystemMetrics(SM_CYSCREEN);
     const int ww = wr.right - wr.left;
     const int wh = wr.bottom - wr.top;
-    HWND hwnd = CreateWindowExW(0, kClass, L"Persona 2 (PSP) - PC Port Recompiler & Launcher", style,
+    HWND hwnd = CreateWindowExW(0, kClass, L"Persona 2 (PSP) - Recompiler & Launcher v1.1", style,
         std::max(0, (sw - ww) / 2), std::max(0, (sh - wh) / 2), ww, wh, nullptr, nullptr, hinst, nullptr);
     if (hwnd == nullptr) return 1;
 

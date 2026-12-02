@@ -39,6 +39,9 @@ jobs:
             -DPSPRECOMP_BUILD_RECOMPILER_GUI=ON
           cmake --build out/recompiler-win --target Persona2Recompiler -j 4
 
+      - name: Verify launcher and edition detection
+        run: python profiles/p2_common/tests/test_release_launcher.py out/recompiler-win/bin/Persona2Recompiler.exe
+
       - name: Package Release ZIP
         run: |
           $tag = $env:GITHUB_REF_NAME
@@ -62,30 +65,38 @@ jobs:
           Quick Start:
           1. Extract this entire folder somewhere permanent (e.g. C:\Games\Persona2-Recompiler\).
           2. Double-click "Persona2Recompiler.exe".
-          3. Drag & drop your Persona 2 ISO (Innocent Sin ULUS-10584 or Eternal Punishment NPJH-50581)
-             into the window or click Browse.
+          3. Drag & drop your Persona 2 ISO into the window or click Browse.
+             Innocent Sin: ULUS-10584 (USA), ULES-01557 (Europe), ULJM-05759 or NPJH-50329 (Japan).
+             Eternal Punishment: ULJM-06081 or NPJH-50581 (Japan / compatible English translation).
           4. Click "Prepare & Recompile" and wait for the native build to complete.
-          5. Click "Launch Game". Press F1 in-game for Resolution, AMD FSR 1.0,
-             60/120 FPS Frame Generation, 1.0x Game Speed Lock, and Audio controls.
+          5. Use "Import PSP Saves" with the game closed, then click "Launch Game".
+             Press F1 in-game for display, frame generation, graphics, and audio settings.
+          6. See source\profiles\p2_common\README.md for the Innocent Sin undub setup.
 
           Prerequisites Checked Automatically by the GUI:
           - MSYS2 UCRT64 (gcc, cmake, ninja, ffmpeg, SDL3) -> Click "Tool Setup Help" inside the GUI
             for the one-line pacman install command if any tool shows MISSING.
           - pspdecrypt.exe (only required if your ISO's EBOOT.BIN is encrypted ~PSP).
+          - Optional shader tools on PATH: glslangValidator for Vulkan and additionally
+            spirv-cross and dxc for native Direct3D 12.
           "@ | Set-Content -Path "$stage\README.txt" -Encoding Ascii
 
           Compress-Archive -Path $stage -DestinationPath "$pkgName.zip" -CompressionLevel Optimal -Force
+
+          $notes = "profiles\p2_common\releases\$tag.md"
+          if (Test-Path -LiteralPath $notes) {
+            Copy-Item -LiteralPath $notes -Destination "release_stage\release-notes.md"
+          } else {
+            "Extract the Windows ZIP, launch Persona2Recompiler.exe, and select your own Persona 2 PSP ISO." |
+              Set-Content -Path "release_stage\release-notes.md"
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: "Persona 2 (PSP) PC Port Recompiler ${{ github.ref_name }}"
-          body: |
-            Windows GUI Recompiler & Launcher (`Persona2Recompiler.exe`) for **Persona 2: Innocent Sin (`ULUS-10584`)** and **Persona 2: Eternal Punishment (`NPJH-50581`)**.
-
-            - Extract `Persona2-PSP-Recompiler-${{ github.ref_name }}-win64.zip`, launch `Persona2Recompiler.exe`, drag & drop your legally owned PSP ISO or `EBOOT.ELF`, and click **Prepare & Recompile**.
-            - `Persona2Recompiler.exe` is also attached standalone (if placing manually next to or in the same folder as the repository).
-            - Press **`F1`** in-game for Resolution, AMD FSR 1.0, 60/120 FPS Motion Frame Generation, 1.0x Game Speed Lock, VSync, and Audio controls.
+          body_path: release_stage/release-notes.md
+          fail_on_unmatched_files: true
           files: |
             Persona2-PSP-Recompiler-${{ github.ref_name }}-win64.zip
             out/recompiler-win/bin/Persona2Recompiler.exe
