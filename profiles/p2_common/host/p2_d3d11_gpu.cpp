@@ -1,4 +1,5 @@
 #include "p2_d3d11_gpu.hpp"
+#include "p2_prompt_glyphs.hpp"
 #include "p2_soft_gpu.hpp"
 #include "p2_texture_decode.hpp"
 #include "p2_xbrz.hpp"
@@ -333,6 +334,33 @@ float4 PSMain(PSIn input) : SV_Target {
         float3 lap = 0.25f * (sample_frame(input.uv + float2(rcp.x, 0)) + sample_frame(input.uv - float2(rcp.x, 0)) +
                               sample_frame(input.uv + float2(0, rcp.y)) + sample_frame(input.uv - float2(0, rcp.y)));
         col = saturate(col + (col - lap) * 0.42f + glow * 0.45f);
+    } else if (preset == 5) { // Cel Ink Outline
+        float n = luma(sample_frame(input.uv + float2(0.0f, -rcp.y)));
+        float s = luma(sample_frame(input.uv + float2(0.0f,  rcp.y)));
+        float e = luma(sample_frame(input.uv + float2( rcp.x, 0.0f)));
+        float w = luma(sample_frame(input.uv + float2(-rcp.x, 0.0f)));
+        float edge = saturate((abs(n - s) + abs(e - w)) * 2.2f - 0.16f);
+        edge = min(edge, 0.72f);
+        float lm = luma(col);
+        col = saturate(lerp(float3(lm, lm, lm), col, 1.18f) * (1.0f - edge * 0.75f));
+    } else if (preset == 6) { // PSP Handheld LCD
+        float gy = 0.93f + 0.07f * sin(input.uv.y * 272.0f * 6.283185f);
+        float gx = 0.94f + 0.06f * sin(input.uv.x * 480.0f * 6.283185f);
+        col = saturate(pow(max(col, 0.0f), 0.95f) * 1.08f * gx * gy);
+    } else if (preset == 7) { // Warm Retro Film
+        float2 d = input.uv - 0.5f;
+        float vig = clamp(1.0f - dot(d, d) * 0.45f, 0.65f, 1.0f);
+        float3 warm = float3(col.r * 1.06f + 0.015f, col.g * 1.01f, col.b * 0.93f);
+        col = saturate(warm * vig);
+    } else if (preset == 8) { // CAS Adaptive Sharpen
+        float3 a = sample_frame(input.uv + float2( rcp.x, 0.0f));
+        float3 b = sample_frame(input.uv + float2(-rcp.x, 0.0f));
+        float3 c = sample_frame(input.uv + float2(0.0f,  rcp.y));
+        float3 d = sample_frame(input.uv + float2(0.0f, -rcp.y));
+        float3 mn = min(col, min(min(a, b), min(c, d)));
+        float3 mx = max(col, max(max(a, b), max(c, d)));
+        float3 sharp = col + (col * 4.0f - (a + b + c + d)) * 0.18f;
+        col = clamp(sharp, mn, mx);
     }
 
     return float4(col, 1.0f);
@@ -701,6 +729,7 @@ struct D3D11GpuBackend::Impl {
             ? cfg.xbrz_scale
             : 0;
         const std::uint64_t cache_key = base_key ^ (static_cast<std::uint64_t>(active_xbrz) << 58u) ^
+                                        (static_cast<std::uint64_t>(cfg.prompt_style) << 54u) ^
                                         (pack_id * 0x9E3779B97F4A7C15ull);
         ++draw_serial;
 
@@ -719,11 +748,11 @@ struct D3D11GpuBackend::Impl {
         } else {
             if (!decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
             pack.maybe_dump_texture(memory, tex, raw_rgba.data());
+            (void)patch_in_game_button_prompts(raw_rgba, tex.width, tex.height,
+                static_cast<PromptStyle>(std::clamp(cfg.prompt_style, 0, 3)));
             if (active_xbrz >= 2) {
-                upscale_xbrz(raw_rgba.data(), tex.width, tex.height, active_xbrz, xbrz_scratch);
+                upscale_texture_2d(raw_rgba.data(), tex.width, tex.height, active_xbrz, xbrz_scratch, upload_w, upload_h);
                 upload_ptr = xbrz_scratch.data();
-                upload_w = static_cast<int>(tex.width) * active_xbrz;
-                upload_h = static_cast<int>(tex.height) * active_xbrz;
             } else {
                 upload_ptr = raw_rgba.data();
             }
@@ -1101,12 +1130,13 @@ void D3D11GpuBackend::shutdown() {
 
 void D3D11GpuBackend::update_settings(const HwGpuSettings &settings) {
 #if defined(_WIN32)
-    const bool xbrz_changed = (settings_.xbrz_scale != settings.xbrz_scale) ||
-                              (settings_.hd_textures != settings.hd_textures);
+    const bool tex_dirty = (settings_.xbrz_scale != settings.xbrz_scale) ||
+                           (settings_.hd_textures != settings.hd_textures) ||
+                           (settings_.prompt_style != settings.prompt_style);
     settings_ = settings;
     settings_.internal_scale = std::clamp(settings_.internal_scale, 1, 4);
     tex_pack_.set_enabled(settings_.hd_textures);
-    if (xbrz_changed && impl_ != nullptr && impl_->dev != nullptr) {
+    if (tex_dirty && impl_ != nullptr && impl_->dev != nullptr) {
         impl_->destroy_textures();
     }
 #else

@@ -17,9 +17,11 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
         "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
         "${P2_COMMON_HOST_DIR}/p2_texture_pack.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_prompt_glyphs.cpp"
         "${P2_COMMON_HOST_DIR}/p2_xbrz.cpp"
         "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_d3d11_gpu.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_vulkan_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
         "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
@@ -67,6 +69,35 @@ function(p2_configure_host_target target_name)
     if(SDL3_FOUND AND NOT ANDROID)
         target_link_libraries(${target_name} PRIVATE SDL3::SDL3)
         target_compile_definitions(${target_name} PRIVATE P2_HAS_SDL3=1)
+        find_program(P2_GLSLANG_VALIDATOR NAMES glslangValidator HINTS "${_p2_mingw_bin}" "C:/msys64/ucrt64/bin")
+        if(P2_GLSLANG_VALIDATOR)
+            set(_p2_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders/${target_name}")
+            file(MAKE_DIRECTORY "${_p2_spv_dir}")
+            set(_p2_spv_headers)
+            foreach(_pair
+                "p2_ge.vert|p2_ge_vert_spv.hpp|kGeVertSpv"
+                "p2_ge.frag|p2_ge_frag_spv.hpp|kGeFragSpv"
+                "p2_post.vert|p2_post_vert_spv.hpp|kPostVertSpv"
+                "p2_post.frag|p2_post_frag_spv.hpp|kPostFragSpv"
+                "p2_ui.vert|p2_ui_vert_spv.hpp|kUiVertSpv"
+                "p2_ui.frag|p2_ui_frag_spv.hpp|kUiFragSpv")
+                string(REPLACE "|" ";" _parts "${_pair}")
+                list(GET _parts 0 _src_name)
+                list(GET _parts 1 _hdr_name)
+                list(GET _parts 2 _var_name)
+                set(_src_path "${PROJECT_SOURCE_DIR}/profiles/p2_common/shaders/${_src_name}")
+                set(_hdr_path "${_p2_spv_dir}/${_hdr_name}")
+                add_custom_command(
+                    OUTPUT "${_hdr_path}"
+                    COMMAND "${P2_GLSLANG_VALIDATOR}" -V "${_src_path}" --vn "${_var_name}" -o "${_hdr_path}"
+                    DEPENDS "${_src_path}"
+                    COMMENT "Compiling SPIR-V shader ${_src_name} for ${target_name}")
+                list(APPEND _p2_spv_headers "${_hdr_path}")
+            endforeach()
+            target_sources(${target_name} PRIVATE ${_p2_spv_headers})
+            target_include_directories(${target_name} PRIVATE "${_p2_spv_dir}")
+            target_compile_definitions(${target_name} PRIVATE P2_HAS_VULKAN_GPU=1)
+        endif()
         if(WIN32 AND TARGET SDL3::SDL3-shared)
             add_custom_command(TARGET ${target_name} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different

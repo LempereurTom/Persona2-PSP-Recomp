@@ -4,6 +4,7 @@
 #include "p2_input.hpp"
 #include "p2_postprocess.hpp"
 #include "p2_soft_gpu.hpp"
+#include "p2_vulkan_gpu.hpp"
 
 #include <array>
 #include <atomic>
@@ -65,6 +66,8 @@ private:
     void maybe_dump_frame(std::size_t non_black_pixels);
     void maybe_dump_hw_frame();
     void install_gpu_sinks();
+    [[nodiscard]] ControllerFamily resolved_prompt_family() const;
+    [[nodiscard]] int resolved_gpu_prompt_style() const;
 
     struct DisplaySettings {
         int resolution_index{1}; // 0:480x272, 1:960x544, 2:1280x720, 3:1440x816, 4:1920x1080, 5:2560x1440
@@ -81,14 +84,17 @@ private:
         bool discord_rpc{true};
         std::string discord_app_id;
 
-        // Visual, audio & performance enhancements:
-        int gpu_backend{1};    // 0:Software (CPU), 1:Hardware GPU (D3D11)
-        int internal_scale{3}; // 1:1x (480x272), 2:2x (960x544), 3:3x (1440x816), 4:4x (1920x1080)
+        // Visual, audio, prompts & input enhancements:
+        int gpu_backend{1};    // 0:Software (CPU), 1:Direct3D 11 (Hardware), 2:Vulkan (Hardware)
+        int internal_scale{3}; // 1..4
         bool hd_textures{true};
-        int xbrz_scale{2};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ
-        int shader_preset{2};  // 0:Off, 1:FXAA, 2:Persona Vibrance, 3:CRT Scanlines, 4:Crisp Bloom
+        int xbrz_scale{2};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ, 5:MMPX 2x, 6:Eagle 2x
+        int shader_preset{2};  // 0..8 (Off, FXAA, Persona Vibrance, CRT, Bloom, Cel Ink, LCD, Warm Film, CAS)
         bool fast_loading{true};
-        int audio_quality{1};  // 0:Standard (44.1k), 1:Hi-Fi Enhanced (48k Soft-Limit)
+        int audio_quality{1};  // 0:Standard, 1:Hi-Fi Clean (Float + Soft-Limiter)
+        int prompt_style{0};   // 0:Auto, 1:PlayStation, 2:Xbox, 3:Nintendo Switch, 4:PSP Classic
+        bool show_control_hints{true};
+        ControlBindings controls{ControlBindings::defaults()};
     };
 
     void load_config();
@@ -101,7 +107,7 @@ private:
     void activate_menu_item(int index);
     void handle_overlay_mouse_click(float win_x, float win_y);
     void handle_overlay_mouse_move(float win_x, float win_y);
-    void render_overlay(bool hw_backend);
+    void render_overlay(int backend_kind); // 0:sw, 1:d3d11, 2:vulkan
     [[nodiscard]] std::string config_file_path() const;
 
     std::string base_title_{"Persona 2 (PSP)"};
@@ -115,11 +121,16 @@ private:
     bool log_display_{false};
     bool settings_open_{false};
     bool eat_game_input_{false};
-    int menu_tab_{0}; // 0: Video & Shaders, 1: Speed, Audio & System
+    int menu_tab_{0}; // 0: Video & Shaders, 1: Speed, Audio & Prompts, 2: Controls
     int menu_cursor_{0};
+    int controls_scroll_{0};
+    int controls_col_{0};    // 0: Keyboard column, 1: Controller column
+    int capturing_action_{-1};
+    bool capturing_pad_{false};
+
     float ui_scale_{2.0f};
-    float ui_logical_w_{450.0f};
-    float ui_logical_h_{276.0f};
+    float ui_logical_w_{454.0f};
+    float ui_logical_h_{278.0f};
     std::chrono::steady_clock::time_point last_ui_activity_{};
     std::chrono::steady_clock::time_point last_pump_{};
     std::uint64_t max_frames_{};
@@ -143,7 +154,8 @@ private:
 
     SoftwareGpu gpu_;
     gpu::D3D11GpuBackend d3d11_gpu_;
-    bool hw_gpu_active_{false};
+    gpu::VulkanGpuBackend vulkan_gpu_;
+    int active_backend_{0}; // 0:Software, 1:D3D11, 2:Vulkan
 
     InputManager input_;
     PadSnapshot last_pad_{};
@@ -156,16 +168,16 @@ private:
     Fsr1Upscaler fsr_;
 
     struct AudioRing {
-        static constexpr std::size_t kCapacityFrames = 22050u;
+        static constexpr std::size_t kCapacityFrames = 44100u;
         std::array<std::int16_t, kCapacityFrames * 2u> pcm{};
         std::size_t read_pos{0u};
         std::size_t write_pos{0u};
         std::size_t count{0u};
         double frac_pos{0.0};
-        float prev_l{0.0f};
-        float prev_r{0.0f};
-        float curr_l{0.0f};
-        float curr_r{0.0f};
+        float fade_gain{0.0f};
+        float hold_l{0.0f};
+        float hold_r{0.0f};
+        bool was_active{false};
     };
     static constexpr std::size_t kAudioChannels = 8u;
 

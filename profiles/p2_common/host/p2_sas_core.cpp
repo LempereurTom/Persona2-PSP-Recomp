@@ -132,8 +132,11 @@ void SasCore::key_on(std::uint32_t voice) {
     v.phase = 0u;
     v.history1 = 0;
     v.history2 = 0;
+    v.prev2 = 0;
     v.previous = 0;
     v.current = 0;
+    v.next = 0;
+    v.decoded = {};
     v.source_ended = v.address == 0u || v.size < (v.pcm ? 2u : 16u);
     v.primed = false;
     v.paused = false;
@@ -320,7 +323,7 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
         const float pan_r = static_cast<float>(voice.right) / static_cast<float>(kVolumeUnity);
 
         for (std::size_t frame = 0; frame < frames; ++frame) {
-            // 4-point Catmull-Rom cubic interpolation for crisp, alias-free pitch shifting.
+            // Smooth overshoot-guarded cubic interpolation preserves crisp SFX without ringing.
             const float t = static_cast<float>(voice.phase) / static_cast<float>(kPitchUnity);
             const float y0 = static_cast<float>(voice.prev2);
             const float y1 = static_cast<float>(voice.previous);
@@ -330,7 +333,11 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
             const float c1 = 0.5f * (y2 - y0);
             const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
             const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-            const float sample = ((c3 * t + c2) * t + c1) * t + c0;
+            const float cubic = ((c3 * t + c2) * t + c1) * t + c0;
+            const float lo = std::min(y1, y2);
+            const float hi = std::max(y1, y2);
+            const float margin = 0.15f * (hi - lo);
+            const float sample = std::clamp(cubic, lo - margin, hi + margin);
 
             step_envelope(voice);
             const float env = static_cast<float>(voice.envelope) / 32768.0f;

@@ -328,4 +328,159 @@ void upscale_xbrz(const std::uint32_t *src, int width, int height, int scale, st
     }
 }
 
+namespace {
+
+[[nodiscard]] std::uint32_t mmpx_luma(std::uint32_t c) noexcept {
+    const std::uint32_t r = c & 0xFFu;
+    const std::uint32_t g = (c >> 8u) & 0xFFu;
+    const std::uint32_t b = (c >> 16u) & 0xFFu;
+    const std::uint32_t a = (c >> 24u) & 0xFFu;
+    return (r + g + b + 1u) * (256u - a);
+}
+
+[[nodiscard]] bool mmpx_same(std::uint32_t a, std::uint32_t b) noexcept {
+    return color_dist_ycbcr(a, b) < 12.0f;
+}
+
+[[nodiscard]] std::uint32_t blend_two(std::uint32_t a, std::uint32_t b) noexcept {
+    std::uint32_t res = a;
+    alpha_blend_px<1, 2>(res, b);
+    return res;
+}
+
+} // namespace
+
+void upscale_mmpx_2x(const std::uint32_t *src, int width, int height, std::vector<std::uint32_t> &dst) {
+    if (src == nullptr || width <= 0 || height <= 0) {
+        dst.clear();
+        return;
+    }
+    const int out_w = width * 2;
+    dst.resize(static_cast<std::size_t>(out_w) * static_cast<std::size_t>(height * 2));
+    const auto at = [&](int x, int y) noexcept -> std::uint32_t {
+        x = std::clamp(x, 0, width - 1);
+        y = std::clamp(y, 0, height - 1);
+        return src[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)];
+    };
+
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::uint32_t A = at(x - 1, y - 1), B = at(x, y - 1), C = at(x + 1, y - 1);
+            const std::uint32_t D = at(x - 1, y),     E = at(x, y),     F = at(x + 1, y);
+            const std::uint32_t G = at(x - 1, y + 1), H = at(x, y + 1), I = at(x + 1, y + 1);
+            const std::uint32_t P = at(x, y - 2), Q = at(x - 2, y), R = at(x + 2, y), S = at(x, y + 2);
+
+            std::uint32_t J = E, K = E, L = E, M = E;
+            if (!(mmpx_same(A, E) && mmpx_same(B, E) && mmpx_same(C, E) && mmpx_same(D, E) &&
+                  mmpx_same(F, E) && mmpx_same(G, E) && mmpx_same(H, E) && mmpx_same(I, E))) {
+                const std::uint32_t Bl = mmpx_luma(B), Dl = mmpx_luma(D), El = mmpx_luma(E);
+                const std::uint32_t Fl = mmpx_luma(F), Hl = mmpx_luma(H);
+                if (mmpx_same(D, B) && !mmpx_same(D, H) && !mmpx_same(B, F)) {
+                    if ((El >= Dl || !mmpx_same(E, A)) && (!mmpx_same(D, Q) || !mmpx_same(B, P))) {
+                        J = (mmpx_same(A, E) && (mmpx_same(C, E) || mmpx_same(G, E))) ? blend_two(D, E) : D;
+                    }
+                }
+                if (mmpx_same(B, F) && !mmpx_same(B, D) && !mmpx_same(F, H)) {
+                    if ((El >= Fl || !mmpx_same(E, C)) && (!mmpx_same(B, P) || !mmpx_same(F, R))) {
+                        K = (mmpx_same(C, E) && (mmpx_same(A, E) || mmpx_same(I, E))) ? blend_two(F, E) : F;
+                    }
+                }
+                if (mmpx_same(H, D) && !mmpx_same(H, F) && !mmpx_same(D, B)) {
+                    if ((El >= Dl || !mmpx_same(E, G)) && (!mmpx_same(H, S) || !mmpx_same(D, Q))) {
+                        L = (mmpx_same(G, E) && (mmpx_same(A, E) || mmpx_same(I, E))) ? blend_two(D, E) : D;
+                    }
+                }
+                if (mmpx_same(F, H) && !mmpx_same(F, B) && !mmpx_same(H, D)) {
+                    if ((El >= Hl || !mmpx_same(E, I)) && (!mmpx_same(F, R) || !mmpx_same(H, S))) {
+                        M = (mmpx_same(I, E) && (mmpx_same(C, E) || mmpx_same(G, E))) ? blend_two(F, E) : F;
+                    }
+                }
+                (void)Bl;
+            }
+            const std::size_t r0 = static_cast<std::size_t>(y * 2) * static_cast<std::size_t>(out_w) + static_cast<std::size_t>(x * 2);
+            const std::size_t r1 = r0 + static_cast<std::size_t>(out_w);
+            dst[r0] = J;
+            dst[r0 + 1u] = K;
+            dst[r1] = L;
+            dst[r1 + 1u] = M;
+        }
+    }
+}
+
+void upscale_eagle_2x(const std::uint32_t *src, int width, int height, std::vector<std::uint32_t> &dst) {
+    if (src == nullptr || width <= 0 || height <= 0) {
+        dst.clear();
+        return;
+    }
+    const int out_w = width * 2;
+    dst.resize(static_cast<std::size_t>(out_w) * static_cast<std::size_t>(height * 2));
+    const auto at = [&](int x, int y) noexcept -> std::uint32_t {
+        x = std::clamp(x, 0, width - 1);
+        y = std::clamp(y, 0, height - 1);
+        return src[static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x)];
+    };
+
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const std::uint32_t S = at(x - 1, y - 1), T = at(x, y - 1), U = at(x + 1, y - 1);
+            const std::uint32_t V = at(x - 1, y),     C = at(x, y),     W = at(x + 1, y);
+            const std::uint32_t X = at(x - 1, y + 1), Y = at(x, y + 1), Z = at(x + 1, y + 1);
+            const std::uint32_t p00 = (mmpx_same(V, S) && mmpx_same(S, T)) ? blend_two(C, S) : C;
+            const std::uint32_t p10 = (mmpx_same(T, U) && mmpx_same(U, W)) ? blend_two(C, U) : C;
+            const std::uint32_t p01 = (mmpx_same(V, X) && mmpx_same(X, Y)) ? blend_two(C, X) : C;
+            const std::uint32_t p11 = (mmpx_same(W, Z) && mmpx_same(Z, Y)) ? blend_two(C, Z) : C;
+
+            const std::size_t r0 = static_cast<std::size_t>(y * 2) * static_cast<std::size_t>(out_w) + static_cast<std::size_t>(x * 2);
+            const std::size_t r1 = r0 + static_cast<std::size_t>(out_w);
+            dst[r0] = p00;
+            dst[r0 + 1u] = p10;
+            dst[r1] = p01;
+            dst[r1 + 1u] = p11;
+        }
+    }
+}
+
+void upscale_texture_2d(const std::uint32_t *src, int width, int height, int mode,
+    std::vector<std::uint32_t> &dst, int &out_width, int &out_height) {
+    if (src == nullptr || width <= 0 || height <= 0 || mode <= 0) {
+        dst.clear();
+        out_width = width;
+        out_height = height;
+        return;
+    }
+    switch (static_cast<TextureScalerMode>(mode)) {
+    case TextureScalerMode::Xbrz2x:
+        upscale_xbrz(src, width, height, 2, dst);
+        out_width = width * 2;
+        out_height = height * 2;
+        break;
+    case TextureScalerMode::Xbrz3x:
+        upscale_xbrz(src, width, height, 3, dst);
+        out_width = width * 3;
+        out_height = height * 3;
+        break;
+    case TextureScalerMode::Xbrz4x:
+        upscale_xbrz(src, width, height, 4, dst);
+        out_width = width * 4;
+        out_height = height * 4;
+        break;
+    case TextureScalerMode::Mmpx2x:
+        upscale_mmpx_2x(src, width, height, dst);
+        out_width = width * 2;
+        out_height = height * 2;
+        break;
+    case TextureScalerMode::Eagle2x:
+        upscale_eagle_2x(src, width, height, dst);
+        out_width = width * 2;
+        out_height = height * 2;
+        break;
+    case TextureScalerMode::Off:
+    default:
+        dst.clear();
+        out_width = width;
+        out_height = height;
+        break;
+    }
+}
+
 } // namespace p2_psp::gpu

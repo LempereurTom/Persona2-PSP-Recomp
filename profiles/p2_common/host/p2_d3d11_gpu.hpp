@@ -14,20 +14,16 @@ namespace p2_psp::gpu {
 
 struct HwGpuSettings {
     int internal_scale{3}; // 1=480x272, 2=960x544, 3=1440x816, 4=1920x1080
-    int xbrz_scale{0};     // 0=Off, 2=2xBRZ, 3=3xBRZ, 4=4xBRZ
-    int shader_preset{2};  // 0=Off, 1=FXAA, 2=Persona Vibrance+FXAA, 3=CRT Scanlines, 4=Crisp Bloom
+    int xbrz_scale{2};     // TextureScalerMode: 0=Off, 2=2xBRZ, 3=3xBRZ, 4=4xBRZ, 5=MMPX2x, 6=Eagle2x
+    int shader_preset{2};  // 0=Off, 1=FXAA, 2=Persona Vibrance, 3=CRT, 4=Bloom, 5=Cel Ink, 6=LCD, 7=Film, 8=CAS Sharpen
     int scaling_mode{0};   // 0=Aspect Fit, 1=Integer, 2=Stretch
-    int texture_filter{2}; // 0=Nearest, 1..3=Bilinear/Smooth
+    int texture_filter{2}; // 0=Nearest, 1..4=Linear/Smooth/Bicubic/FSR
+    int prompt_style{0};   // 0=PSP/Off, 1=PlayStation, 2=Xbox, 3=Nintendo Switch
     bool hd_textures{true};
     bool vsync{true};
 };
 
 // Direct3D 11 Hardware GPU Renderer & Post-Processing Pipeline for Persona 2 (PSP).
-// Renders all PSP GE 3D + 2D draw calls directly to scaled VRAM render targets
-// (1x..4x internal resolution with hardware depth/alpha/blending), supports
-// PPSSPP HD texture packs + 2D xBRZ sprite/texture scaling, runs multi-preset
-// HLSL post-processing shaders, supports GPU frame-generation blending, and
-// draws the crisp UI overlay directly on GPU without CPU readback overhead.
 class D3D11GpuBackend {
 public:
     D3D11GpuBackend();
@@ -40,16 +36,13 @@ public:
     void update_settings(const HwGpuSettings &settings);
     void on_window_resized();
 
-    // GE event sinks:
     void apply_draw(const psprecomp::GuestMemory &memory, const DrawCall &call);
     void apply_transfer(const psprecomp::GuestMemory &memory, const BlockTransfer &transfer);
 
-    // Frame presentation + optional GPU frame interpolation:
     void begin_display_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr, std::uint32_t stride,
         std::uint32_t format, const std::uint32_t *fallback_rgba);
     void render_scene_pass(float interp_t, int frame_gen_mode);
 
-    // Native GPU overlay drawing (called between render_scene_pass and present):
     void begin_overlay(float ui_scale, float logical_w, float logical_h);
     void fill_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
     void stroke_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a);
@@ -58,7 +51,6 @@ public:
     void present();
     void end_overlay_and_present();
 
-    // Test / screenshot helper: captures current presented image as RGBA8888 (out_w x out_h).
     bool capture_backbuffer_rgba(std::vector<std::uint32_t> &out_rgba, int &out_w, int &out_h);
 
     [[nodiscard]] int output_width() const noexcept { return out_w_; }
