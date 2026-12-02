@@ -27,14 +27,14 @@ import extract_iso  # noqa: E402
 
 
 EXPECTED_DISC_IDS = {
-    "p2is": {"ULUS-10584", "ULES-01511", "NPJH-50393", "ULJM-05759"},
+    "p2is": {"ULUS-10584", "ULES-01557", "NPJH-50329", "ULJM-05759"},
     "p2ep": {"NPJH-50581", "ULJM-06081"},
 }
 
 INSTALL_DATA_MARKERS = ("install", "instdata", "install.dat")
 
 SAVE_SOURCES = {
-    "p2is": (("ULUS10584",), "P2PTUMI.SAV"),
+    "p2is": (("ULUS10584", "ULES01557", "NPJH50329", "ULJM05759"), "P2PTUMI.SAV"),
     "p2ep": (("NPJH50581", "ULJM06081"), "P2PBATU.SAV"),
 }
 
@@ -186,10 +186,7 @@ def prepare_iso(args: argparse.Namespace, iso_path: Path, game_dir: Path) -> int
     print(f"Detected PARAM.SFO -> DISC_ID={disc_id!r}, TITLE={title!r}")
     expected_norm = {x.replace("-", "") for x in EXPECTED_DISC_IDS[args.profile]}
     if normalized_disc_id not in expected_norm:
-        print(
-            f"warning: DISC_ID {disc_id!r} not in expected set {sorted(EXPECTED_DISC_IDS[args.profile])}",
-            file=sys.stderr,
-        )
+        raise ValueError(f"DISC_ID {disc_id!r} is not a supported {args.profile} edition")
 
     eboot_bin = sysdir / "EBOOT.BIN"
     if not eboot_bin.is_file():
@@ -265,6 +262,9 @@ def main(argv: list[str]) -> int:
     try:
         if args.iso:
             source = args.iso.resolve(strict=True)
+            expected = {value.replace("-", "") for value in EXPECTED_DISC_IDS[args.profile]}
+            if iso_disc_id(source) not in expected:
+                raise ValueError(f"The ISO does not match {args.profile}. Expected: {', '.join(sorted(expected))}.")
             if args.undub_patch:
                 patch = args.undub_patch.resolve(strict=True)
                 decoder = args.xdelta3 or shutil.which("xdelta3")

@@ -10,7 +10,7 @@ Shared infrastructure for both untouched PSP Persona 2 static-recompilation prof
 
 ## Import PSP saves
 
-With the game closed, connect the PSP memory stick or use a backup of its `PSP/SAVEDATA` directory. From the repository root, run the matching script:
+With the game closed, select its profile in the v1.1 launcher and click **Import PSP Saves**. Select a slot folder, the PSP memory stick, or a backup of its `PSP/SAVEDATA` directory. If you prefer PowerShell, run the matching script from the repository root:
 
 ```powershell
 .\profiles\p2is\scripts\prepare_game.ps1 -PspSaves "E:\PSP\SAVEDATA"
