@@ -30,8 +30,7 @@ void test_psp_file_hash_uses_zero_padding() {
     require(saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key) == expected,
         "authenticate the stored unaligned PSP ciphertext with zero padding");
     ciphertext.back() ^= 1u;
-    require(saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key) != expected,
-        "reject modified ciphertext");
+    require(saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key) != expected, "reject modified ciphertext");
 }
 
 void test_load(const fs::path &stick, const std::string &game, const std::string &file) {
@@ -89,8 +88,8 @@ void test_load(const fs::path &stick, const std::string &game, const std::string
 } // namespace
 
 int main() {
-    const auto stick = fs::temp_directory_path() / ("p2-save-test-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto stick = fs::temp_directory_path() /
+        ("p2-save-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(stick)) return 1;
     int result = 0;
     try {
