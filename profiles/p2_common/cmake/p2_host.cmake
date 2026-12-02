@@ -16,7 +16,10 @@ function(p2_configure_host_target target_name)
         "${P2_COMMON_HOST_DIR}/p2_sas_core.cpp"
         "${P2_COMMON_HOST_DIR}/p2_ge_state.cpp"
         "${P2_COMMON_HOST_DIR}/p2_texture_decode.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_texture_pack.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_xbrz.cpp"
         "${P2_COMMON_HOST_DIR}/p2_soft_gpu.cpp"
+        "${P2_COMMON_HOST_DIR}/p2_d3d11_gpu.cpp"
         "${P2_COMMON_HOST_DIR}/p2_postprocess.cpp"
         "${P2_COMMON_HOST_DIR}/p2_discord_rpc.cpp"
         "${P2_COMMON_HOST_DIR}/p2_input.cpp"
@@ -28,6 +31,7 @@ function(p2_configure_host_target target_name)
     if(WIN32)
         # Launch as a native Windows GUI app so Explorer double-clicks never pop a CMD window.
         set_target_properties(${target_name} PROPERTIES WIN32_EXECUTABLE TRUE)
+        target_link_libraries(${target_name} PRIVATE d3d11 dxgi d3dcompiler_47 windowscodecs ole32)
         if(MSVC)
             target_link_options(${target_name} PRIVATE "/STACK:67108864" "/ENTRY:mainCRTStartup")
         else()

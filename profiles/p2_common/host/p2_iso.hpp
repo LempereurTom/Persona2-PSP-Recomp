@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -7,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace p2_psp {
@@ -33,12 +35,24 @@ public:
     [[nodiscard]] std::vector<std::string> list(std::string directory) const;
 
 private:
+    static constexpr std::uint64_t kCacheBlockSize = 131072u; // 128 KB blocks
+    static constexpr std::size_t kCacheMaxBlocks = 64u;       // 8 MB ISO read-ahead cache
+
+    struct CacheBlock {
+        std::uint64_t block_index{UINT64_MAX};
+        std::uint64_t last_used{};
+        std::vector<std::uint8_t> data;
+    };
+
     void scan_directory(std::uint32_t lba, std::uint32_t size, const std::string &prefix, int depth);
     [[nodiscard]] static std::string normalize(std::string path);
 
     std::ifstream file_;
     std::uint64_t size_bytes_{};
     std::map<std::string, Entry> entries_;
+    std::vector<CacheBlock> cache_;
+    std::unordered_map<std::uint64_t, std::size_t> cache_index_;
+    std::uint64_t cache_serial_{};
 };
 
 } // namespace p2_psp

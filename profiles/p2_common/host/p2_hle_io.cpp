@@ -1,5 +1,6 @@
 #include "p2_hle.hpp"
 #include "p2_iso.hpp"
+#include "p2_sdl_host.hpp"
 
 #include "psprecomp/common.hpp"
 
@@ -265,6 +266,7 @@ void register_io(HleRegistrar &hle, const std::filesystem::path &game_dir, const
         OpenFile &file = found->second;
         std::vector<std::uint8_t> buffer;
         if (file.kind == OpenFile::Kind::Disc) {
+            sdl_host().note_disc_io();
             const std::uint64_t available = file.position < file.size ? file.size - file.position : 0u;
             requested = static_cast<std::uint32_t>(std::min<std::uint64_t>(requested, available));
             buffer.resize(requested);

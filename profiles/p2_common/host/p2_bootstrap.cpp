@@ -188,6 +188,7 @@ int run_bootstrap(const ProfileIdentity &identity, int argc, char **argv) {
 
         const bool headless = std::getenv("P2_HEADLESS") != nullptr;
         (void)sdl_host().initialize(identity.title, static_cast<double>(identity.sim_hz), runtime.memory(), headless);
+        kernel().set_fast_load_check([]() { return sdl_host().is_fast_loading(); });
         if (!headless) {
             discord_presence().start(identity.discord_app_id, identity.title, identity.discord_large_image);
         }

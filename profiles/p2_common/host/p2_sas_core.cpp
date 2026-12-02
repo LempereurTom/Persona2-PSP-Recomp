@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <vector>
 
 namespace p2_psp::audio {
 namespace {
@@ -214,7 +216,9 @@ void SasCore::decode_block(const psprecomp::GuestMemory &memory, SasVoice &voice
 }
 
 void SasCore::advance_source(const psprecomp::GuestMemory &memory, SasVoice &voice) {
+    voice.prev2 = voice.previous;
     voice.previous = voice.current;
+    voice.current = voice.next;
     if (voice.pcm) {
         const std::uint32_t offset = voice.block;
         if (offset + 2u > voice.size) {
@@ -222,12 +226,12 @@ void SasCore::advance_source(const psprecomp::GuestMemory &memory, SasVoice &voi
                 voice.block = 0u;
             } else {
                 voice.source_ended = true;
-                voice.current = 0;
+                voice.next = 0;
                 return;
             }
         }
         const std::uint8_t *sample = memory.raw_pointer(voice.address + voice.block, 2u);
-        voice.current =
+        voice.next =
             sample != nullptr ? static_cast<std::int16_t>(sample[0] | (sample[1] << 8)) : static_cast<std::int16_t>(0);
         voice.block += 2u;
         return;
@@ -235,11 +239,11 @@ void SasCore::advance_source(const psprecomp::GuestMemory &memory, SasVoice &voi
     if (voice.index >= 28) {
         decode_block(memory, voice);
         if (voice.source_ended) {
-            voice.current = 0;
+            voice.next = 0;
             return;
         }
     }
-    voice.current = voice.decoded[static_cast<std::size_t>(voice.index++)];
+    voice.next = voice.decoded[static_cast<std::size_t>(voice.index++)];
 }
 
 void SasCore::step_envelope(SasVoice &voice) {
@@ -300,7 +304,9 @@ void SasCore::step_envelope(SasVoice &voice) {
 }
 
 void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output, std::size_t frames) {
-    std::fill_n(output, frames * 2u, static_cast<std::int16_t>(0));
+    thread_local std::vector<float> accum;
+    accum.assign(frames * 2u, 0.0f);
+
     for (std::uint32_t index = 0; index < max_voices_; ++index) {
         SasVoice &voice = voices_[index];
         if (!voice.playing || voice.paused) continue;
@@ -308,15 +314,30 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
             voice.primed = true;
             advance_source(memory, voice);
             advance_source(memory, voice);
+            advance_source(memory, voice);
         }
+        const float pan_l = static_cast<float>(voice.left) / static_cast<float>(kVolumeUnity);
+        const float pan_r = static_cast<float>(voice.right) / static_cast<float>(kVolumeUnity);
+
         for (std::size_t frame = 0; frame < frames; ++frame) {
-            const std::int32_t span = voice.current - voice.previous;
-            const std::int32_t sample = voice.previous + ((span * static_cast<std::int32_t>(voice.phase)) >> 12);
+            // 4-point Catmull-Rom cubic interpolation for crisp, alias-free pitch shifting.
+            const float t = static_cast<float>(voice.phase) / static_cast<float>(kPitchUnity);
+            const float y0 = static_cast<float>(voice.prev2);
+            const float y1 = static_cast<float>(voice.previous);
+            const float y2 = static_cast<float>(voice.current);
+            const float y3 = static_cast<float>(voice.next);
+            const float c0 = y1;
+            const float c1 = 0.5f * (y2 - y0);
+            const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+            const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+            const float sample = ((c3 * t + c2) * t + c1) * t + c0;
+
             step_envelope(voice);
-            const std::int32_t scaled = (sample * voice.envelope) >> 15;
+            const float env = static_cast<float>(voice.envelope) / 32768.0f;
+            const float scaled = sample * env;
             const std::size_t slot = frame * 2u;
-            output[slot] = static_cast<std::int16_t>(clamp16(output[slot] + ((scaled * voice.left) >> 12)));
-            output[slot + 1u] = static_cast<std::int16_t>(clamp16(output[slot + 1u] + ((scaled * voice.right) >> 12)));
+            accum[slot] += scaled * pan_l;
+            accum[slot + 1u] += scaled * pan_r;
 
             voice.phase += voice.pitch;
             while (voice.phase >= kPitchUnity) {
@@ -331,6 +352,17 @@ void SasCore::render(const psprecomp::GuestMemory &memory, std::int16_t *output,
             }
             if (!voice.playing) break;
         }
+    }
+
+    // Soft-knee saturation prevents harsh clipping distortion on dense battle SFX mixes.
+    for (std::size_t i = 0; i < frames * 2u; ++i) {
+        const float s = accum[i];
+        float out_f = s;
+        if (std::abs(s) > 26000.0f) {
+            const float norm = s / 32767.0f;
+            out_f = std::tanh(norm * 0.90f) / std::tanh(0.90f) * 32767.0f;
+        }
+        output[i] = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lrintf(out_f)), -32768, 32767));
     }
 }
 

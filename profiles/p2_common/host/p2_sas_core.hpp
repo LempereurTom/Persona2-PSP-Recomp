@@ -31,8 +31,10 @@ struct SasVoice {
     std::int32_t history1{};
     std::int32_t history2{};
     std::array<std::int16_t, 28> decoded{};
+    std::int16_t prev2{};
     std::int16_t previous{};
     std::int16_t current{};
+    std::int16_t next{};
     bool source_ended{};
     bool primed{};
 

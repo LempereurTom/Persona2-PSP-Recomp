@@ -1,0 +1,331 @@
+#include "p2_xbrz.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+
+namespace p2_psp::gpu {
+namespace {
+
+constexpr float kLuminanceWeight = 1.0f;
+constexpr float kEqualColorTol = 30.0f;
+constexpr float kDominantDirThreshold = 3.6f;
+constexpr float kSteepDirThreshold = 2.2f;
+
+enum BlendDir : std::uint8_t {
+    kBlendNone = 0,
+    kBlendNormal = 1,
+    kBlendDominant = 2,
+};
+
+[[nodiscard]] inline std::uint8_t get_r(std::uint32_t c) noexcept { return static_cast<std::uint8_t>(c & 0xFFu); }
+[[nodiscard]] inline std::uint8_t get_g(std::uint32_t c) noexcept { return static_cast<std::uint8_t>((c >> 8u) & 0xFFu); }
+[[nodiscard]] inline std::uint8_t get_b(std::uint32_t c) noexcept { return static_cast<std::uint8_t>((c >> 16u) & 0xFFu); }
+[[nodiscard]] inline std::uint8_t get_a(std::uint32_t c) noexcept { return static_cast<std::uint8_t>((c >> 24u) & 0xFFu); }
+
+// Perceptual YCbCr color distance with alpha sensitivity so sprite cutouts stay sharp.
+[[nodiscard]] float color_dist_ycbcr(std::uint32_t p1, std::uint32_t p2) noexcept {
+    if (p1 == p2) return 0.0f;
+    const float a1 = static_cast<float>(get_a(p1));
+    const float a2 = static_cast<float>(get_a(p2));
+    const float da = a1 - a2;
+    if (a1 == 0.0f && a2 == 0.0f) return 0.0f;
+
+    const float dr = static_cast<float>(get_r(p1)) - static_cast<float>(get_r(p2));
+    const float dg = static_cast<float>(get_g(p1)) - static_cast<float>(get_g(p2));
+    const float db = static_cast<float>(get_b(p1)) - static_cast<float>(get_b(p2));
+
+    const float y = 0.299f * dr + 0.587f * dg + 0.114f * db;
+    const float cb = -0.168736f * dr - 0.331264f * dg + 0.5f * db;
+    const float cr = 0.5f * dr - 0.418688f * dg - 0.081312f * db;
+
+    const float c_dist = std::sqrt((kLuminanceWeight * y) * (kLuminanceWeight * y) + cb * cb + cr * cr);
+    const float avg_a = 0.5f * (a1 + a2) / 255.0f;
+    return c_dist * avg_a + std::abs(da) * 1.6f;
+}
+
+[[nodiscard]] inline bool eq_color(std::uint32_t c1, std::uint32_t c2) noexcept {
+    return color_dist_ycbcr(c1, c2) < kEqualColorTol;
+}
+
+template <int N, int M>
+inline void alpha_blend_px(std::uint32_t &dst, std::uint32_t src) noexcept {
+    const std::uint32_t sa = get_a(src);
+    const std::uint32_t da = get_a(dst);
+    const std::uint32_t w_src = sa * static_cast<std::uint32_t>(N);
+    const std::uint32_t w_dst = da * static_cast<std::uint32_t>(M - N);
+    const std::uint32_t total = w_src + w_dst;
+    if (total == 0u) {
+        dst = 0u;
+        return;
+    }
+    const std::uint32_t out_a = (sa * static_cast<std::uint32_t>(N) + da * static_cast<std::uint32_t>(M - N) + M / 2u) / static_cast<std::uint32_t>(M);
+    const std::uint32_t r = (get_r(src) * w_src + get_r(dst) * w_dst + total / 2u) / total;
+    const std::uint32_t g = (get_g(src) * w_src + get_g(dst) * w_dst + total / 2u) / total;
+    const std::uint32_t b = (get_b(src) * w_src + get_b(dst) * w_dst + total / 2u) / total;
+    dst = r | (g << 8u) | (b << 16u) | (out_a << 24u);
+}
+
+// 3x3 pixel kernel neighborhood (rotated per corner):
+//   A B C
+//   D E F
+//   G H I
+struct Kernel3x3 {
+    std::uint32_t a, b, c;
+    std::uint32_t d, e, f;
+    std::uint32_t g, h, i;
+};
+
+struct Kernel4x4 {
+    std::uint32_t a, b, c, d;
+    std::uint32_t e, f, g, h;
+    std::uint32_t i, j, k, l;
+    std::uint32_t m, n, o, p;
+};
+
+// Rotated corner detector evaluating blending style for one quadrant of pixel E.
+[[nodiscard]] std::uint8_t detect_blend_corner(const Kernel4x4 &ker) noexcept {
+    // ker mapped so bottom-right is the E-F-H-I corner:
+    //   e f g h
+    //   i j k l   where e/f/g/h etc correspond to extended 4x4 around F/G/E/J/K:
+    // Let's keep indices explicit: a..p row-major, E = f, F = g, H = j, I = k, D = e, B = b, C = c, G = i,
+    // F2 = h, H2 = n, J/K outer neighbors = l, o, p.
+    const std::uint32_t B = ker.b;
+    const std::uint32_t C = ker.c;
+    const std::uint32_t D = ker.e;
+    const std::uint32_t E = ker.f;
+    const std::uint32_t F = ker.g;
+    const std::uint32_t F2 = ker.h;
+    const std::uint32_t G = ker.i;
+    const std::uint32_t H = ker.j;
+    const std::uint32_t I = ker.k;
+    const std::uint32_t H2 = ker.n;
+
+    if ((eq_color(E, F) && eq_color(H, I)) || (eq_color(E, H) && eq_color(F, I))) {
+        return kBlendNone;
+    }
+
+    const float jg = color_dist_ycbcr(B, G) + color_dist_ycbcr(G, H2) + color_dist_ycbcr(C, I) +
+                     color_dist_ycbcr(I, F2) + 4.0f * color_dist_ycbcr(E, H);
+    const float kf = color_dist_ycbcr(D, C) + color_dist_ycbcr(C, F2) + color_dist_ycbcr(H, F) +
+                     color_dist_ycbcr(F, ker.l) + 4.0f * color_dist_ycbcr(F, I);
+    (void)kf;
+
+    const float d_grad1 = color_dist_ycbcr(E, C) + color_dist_ycbcr(E, G) +
+                          color_dist_ycbcr(I, F2) + color_dist_ycbcr(I, H2) + 4.0f * color_dist_ycbcr(F, H);
+    const float d_grad2 = color_dist_ycbcr(F, B) + color_dist_ycbcr(F, I) +
+                          color_dist_ycbcr(H, D) + color_dist_ycbcr(H, I) + 4.0f * color_dist_ycbcr(E, I);
+    (void)jg;
+
+    if (d_grad1 < d_grad2) {
+        if (d_grad1 * kDominantDirThreshold < d_grad2) {
+            return kBlendDominant;
+        }
+        return kBlendNormal;
+    }
+    return kBlendNone;
+}
+
+template <int Scale>
+struct OutPatch {
+    std::uint32_t *base;
+    int stride;
+
+    inline void set(int x, int y, std::uint32_t val) const noexcept {
+        base[y * stride + x] = val;
+    }
+    inline std::uint32_t &at(int x, int y) const noexcept {
+        return base[y * stride + x];
+    }
+};
+
+// Rotated coordinate mapper for the 4 corners (0=BR, 1=BL, 2=TL, 3=TR).
+template <int Scale, int Rot>
+struct RotPatch {
+    OutPatch<Scale> p;
+
+    inline std::uint32_t &ref(int x, int y) const noexcept {
+        if constexpr (Rot == 0) return p.at(x, y);
+        else if constexpr (Rot == 1) return p.at(y, Scale - 1 - x);
+        else if constexpr (Rot == 2) return p.at(Scale - 1 - x, Scale - 1 - y);
+        else return p.at(Scale - 1 - y, x);
+    }
+};
+
+template <int Scale, int Rot>
+inline void blend_corner(RotPatch<Scale, Rot> out, std::uint8_t blend_type, const Kernel3x3 &k) noexcept {
+    if (blend_type == kBlendNone) return;
+
+    const bool eq_fg = eq_color(k.f, k.b) && eq_color(k.h, k.d);
+    const std::uint32_t px = (color_dist_ycbcr(k.e, k.f) <= color_dist_ycbcr(k.e, k.h)) ? k.f : k.h;
+
+    const bool do_steep = (kSteepDirThreshold * color_dist_ycbcr(k.f, k.c) <= color_dist_ycbcr(k.h, k.g)) &&
+                          !eq_color(k.e, k.c) && !eq_color(k.b, k.c);
+    const bool do_shallow = (kSteepDirThreshold * color_dist_ycbcr(k.h, k.g) <= color_dist_ycbcr(k.f, k.c)) &&
+                            !eq_color(k.e, k.g) && !eq_color(k.d, k.g);
+
+    if constexpr (Scale == 2) {
+        if (blend_type == kBlendDominant || eq_fg) {
+            if (do_shallow) {
+                alpha_blend_px<3, 4>(out.ref(1, 1), px);
+                alpha_blend_px<1, 4>(out.ref(0, 1), px);
+            } else if (do_steep) {
+                alpha_blend_px<3, 4>(out.ref(1, 1), px);
+                alpha_blend_px<1, 4>(out.ref(1, 0), px);
+            } else {
+                alpha_blend_px<1, 2>(out.ref(1, 1), px);
+            }
+        } else {
+            alpha_blend_px<1, 2>(out.ref(1, 1), px);
+        }
+    } else if constexpr (Scale == 3) {
+        if (blend_type == kBlendDominant || eq_fg) {
+            if (do_shallow) {
+                alpha_blend_px<1, 4>(out.ref(0, 2), px);
+                alpha_blend_px<3, 4>(out.ref(1, 2), px);
+                out.ref(2, 2) = px;
+                alpha_blend_px<1, 4>(out.ref(2, 1), px);
+            } else if (do_steep) {
+                alpha_blend_px<1, 4>(out.ref(2, 0), px);
+                alpha_blend_px<3, 4>(out.ref(2, 1), px);
+                out.ref(2, 2) = px;
+                alpha_blend_px<1, 4>(out.ref(1, 2), px);
+            } else {
+                alpha_blend_px<1, 8>(out.ref(2, 1), px);
+                alpha_blend_px<1, 8>(out.ref(1, 2), px);
+                alpha_blend_px<7, 8>(out.ref(2, 2), px);
+            }
+        } else {
+            alpha_blend_px<1, 2>(out.ref(2, 2), px);
+        }
+    } else if constexpr (Scale == 4) {
+        if (blend_type == kBlendDominant || eq_fg) {
+            if (do_shallow) {
+                alpha_blend_px<1, 4>(out.ref(0, 3), px);
+                alpha_blend_px<3, 4>(out.ref(1, 3), px);
+                out.ref(2, 3) = px;
+                out.ref(3, 3) = px;
+                alpha_blend_px<1, 4>(out.ref(2, 2), px);
+                alpha_blend_px<3, 4>(out.ref(3, 2), px);
+            } else if (do_steep) {
+                alpha_blend_px<1, 4>(out.ref(3, 0), px);
+                alpha_blend_px<3, 4>(out.ref(3, 1), px);
+                out.ref(3, 2) = px;
+                out.ref(3, 3) = px;
+                alpha_blend_px<1, 4>(out.ref(2, 2), px);
+                alpha_blend_px<3, 4>(out.ref(2, 3), px);
+            } else {
+                alpha_blend_px<1, 2>(out.ref(3, 2), px);
+                alpha_blend_px<1, 2>(out.ref(2, 3), px);
+                out.ref(3, 3) = px;
+            }
+        } else {
+            alpha_blend_px<1, 4>(out.ref(3, 2), px);
+            alpha_blend_px<1, 4>(out.ref(2, 3), px);
+            alpha_blend_px<3, 4>(out.ref(3, 3), px);
+        }
+    }
+}
+
+template <int Scale>
+void run_xbrz(const std::uint32_t *src, int w, int h, std::uint32_t *dst) {
+    const auto sample = [&](int x, int y) noexcept -> std::uint32_t {
+        x = std::clamp(x, 0, w - 1);
+        y = std::clamp(y, 0, h - 1);
+        return src[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
+    };
+
+    const int out_w = w * Scale;
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::uint32_t e = sample(x, y);
+
+            // Fill base solid block first.
+            OutPatch<Scale> patch{
+                dst + (static_cast<std::size_t>(y * Scale) * static_cast<std::size_t>(out_w) + static_cast<std::size_t>(x * Scale)),
+                out_w};
+            for (int py = 0; py < Scale; ++py) {
+                for (int px = 0; px < Scale; ++px) {
+                    patch.set(px, py, e);
+                }
+            }
+
+            // Sample 5x5 neighborhood centered at (x, y).
+            const std::uint32_t a1 = sample(x - 1, y - 2);
+            const std::uint32_t b1 = sample(x,     y - 2);
+            const std::uint32_t c1 = sample(x + 1, y - 2);
+
+            const std::uint32_t a0 = sample(x - 2, y - 1);
+            const std::uint32_t a  = sample(x - 1, y - 1);
+            const std::uint32_t b  = sample(x,     y - 1);
+            const std::uint32_t c  = sample(x + 1, y - 1);
+            const std::uint32_t c4 = sample(x + 2, y - 1);
+
+            const std::uint32_t d0 = sample(x - 2, y);
+            const std::uint32_t d  = sample(x - 1, y);
+            const std::uint32_t f  = sample(x + 1, y);
+            const std::uint32_t f4 = sample(x + 2, y);
+
+            const std::uint32_t g0 = sample(x - 2, y + 1);
+            const std::uint32_t g  = sample(x - 1, y + 1);
+            const std::uint32_t h  = sample(x,     y + 1);
+            const std::uint32_t i  = sample(x + 1, y + 1);
+            const std::uint32_t i4 = sample(x + 2, y + 1);
+
+            const std::uint32_t g5 = sample(x - 1, y + 2);
+            const std::uint32_t h5 = sample(x,     y + 2);
+            const std::uint32_t i5 = sample(x + 1, y + 2);
+
+            // Corner 0: bottom-right (F, H, I)
+            {
+                const Kernel4x4 k4{a, b, c, c4, d, e, f, f4, g, h, i, i4, g5, h5, i5, 0u};
+                const Kernel3x3 k3{a, b, c, d, e, f, g, h, i};
+                blend_corner<Scale, 0>({patch}, detect_blend_corner(k4), k3);
+            }
+            // Corner 1: bottom-left (rotated 90 deg CCW -> right becomes down: H, D, G)
+            {
+                const Kernel4x4 k4{c, f, i, i5, b, e, h, h5, a, d, g, g5, a0, d0, g0, 0u};
+                const Kernel3x3 k3{c, f, i, b, e, h, a, d, g};
+                blend_corner<Scale, 1>({patch}, detect_blend_corner(k4), k3);
+            }
+            // Corner 2: top-left (rotated 180 deg: D, B, A)
+            {
+                const Kernel4x4 k4{i, h, g, g0, f, e, d, d0, c, b, a, a0, c1, b1, a1, 0u};
+                const Kernel3x3 k3{i, h, g, f, e, d, c, b, a};
+                blend_corner<Scale, 2>({patch}, detect_blend_corner(k4), k3);
+            }
+            // Corner 3: top-right (rotated 270 deg CCW: B, F, C)
+            {
+                const Kernel4x4 k4{g, d, a, a1, h, e, b, b1, i, f, c, c1, i4, f4, c4, 0u};
+                const Kernel3x3 k3{g, d, a, h, e, b, i, f, c};
+                blend_corner<Scale, 3>({patch}, detect_blend_corner(k4), k3);
+            }
+        }
+    }
+}
+
+} // namespace
+
+void upscale_xbrz(const std::uint32_t *src, int width, int height, int scale, std::vector<std::uint32_t> &dst) {
+    if (src == nullptr || width <= 0 || height <= 0) {
+        dst.clear();
+        return;
+    }
+    const int clamped_scale = std::clamp(scale, 2, 4);
+    dst.resize(static_cast<std::size_t>(width * clamped_scale) * static_cast<std::size_t>(height * clamped_scale));
+    switch (clamped_scale) {
+    case 2:
+        run_xbrz<2>(src, width, height, dst.data());
+        break;
+    case 3:
+        run_xbrz<3>(src, width, height, dst.data());
+        break;
+    case 4:
+    default:
+        run_xbrz<4>(src, width, height, dst.data());
+        break;
+    }
+}
+
+} // namespace p2_psp::gpu

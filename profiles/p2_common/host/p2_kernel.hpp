@@ -188,6 +188,8 @@ public:
         real_time_pacing_ = enabled;
         if (!enabled) pacing_started_ = false;
     }
+    using FastLoadCheck = std::function<bool()>;
+    void set_fast_load_check(FastLoadCheck cb) { fast_load_check_ = std::move(cb); }
 
     [[nodiscard]] SceUID allocate_uid() noexcept { return next_uid_++; }
     [[nodiscard]] Thread *find_thread(SceUID uid) noexcept;
@@ -288,6 +290,7 @@ private:
     std::uint64_t vblank_count_{};
     bool dispatch_enabled_{true};
     bool interrupts_enabled_{true};
+    FastLoadCheck fast_load_check_;
 
     std::map<SceUID, MemoryBlock> blocks_;
     std::vector<FreeRange> free_ranges_;

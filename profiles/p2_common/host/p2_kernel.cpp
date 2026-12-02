@@ -478,6 +478,12 @@ bool Kernel::pace_to_real_time() {
     }
     using Clock = std::chrono::steady_clock;
     const Clock::time_point now = Clock::now();
+    if (fast_load_check_ && fast_load_check_()) {
+        pacing_started_ = true;
+        pacing_real_base_ = now;
+        pacing_virtual_base_ = now_us_;
+        return false;
+    }
     if (!pacing_started_) {
         pacing_started_ = true;
         pacing_real_base_ = now;

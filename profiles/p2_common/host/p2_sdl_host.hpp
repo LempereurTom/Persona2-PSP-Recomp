@@ -1,10 +1,12 @@
 #pragma once
 
+#include "p2_d3d11_gpu.hpp"
 #include "p2_input.hpp"
 #include "p2_postprocess.hpp"
 #include "p2_soft_gpu.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +37,9 @@ public:
     [[nodiscard]] double measured_fps() const noexcept { return measured_fps_; }
     [[nodiscard]] SoftwareGpu &gpu() noexcept { return gpu_; }
 
+    void note_disc_io() noexcept;
+    [[nodiscard]] bool is_fast_loading() const noexcept;
+
     PadSnapshot poll_input();
     void present_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr, std::uint32_t stride,
         std::uint32_t format, std::uint32_t sync = 1u);
@@ -55,14 +60,17 @@ private:
     void apply_auto_input(PadSnapshot &snap) const;
     void pace_subframe(std::chrono::steady_clock::time_point deadline, bool limit_fps);
     void render_and_present_pixels(const std::uint32_t *src_rgba);
+    void render_and_present_hw(float interp_t, int frame_gen_mode);
     void update_title();
     void maybe_dump_frame(std::size_t non_black_pixels);
+    void maybe_dump_hw_frame();
+    void install_gpu_sinks();
 
     struct DisplaySettings {
         int resolution_index{1}; // 0:480x272, 1:960x544, 2:1280x720, 3:1440x816, 4:1920x1080, 5:2560x1440
         bool fullscreen{false};
         int scaling_mode{0};   // 0:Aspect Fit, 1:Integer, 2:Stretch
-        int texture_filter{0}; // 0:Nearest, 1:Linear, 2:FSR 1.0 Balanced, 3:FSR 1.0 Ultra Crisp
+        int texture_filter{2}; // 0:Nearest, 1:Linear, 2:FSR 1.0 Balanced, 3:FSR 1.0 Ultra Crisp
         int frame_gen{1};      // 0:Off, 1:Motion Smooth, 2:Blend Smooth
         int framerate_mode{0}; // 0:30 FPS, 1:60 FPS, 2:120 FPS, 3:Unlocked
         int sim_speed_mode{0}; // 0:1.0x Normal (30 Hz), 1:Unlocked
@@ -72,17 +80,28 @@ private:
         bool muted{false};
         bool discord_rpc{true};
         std::string discord_app_id;
+
+        // Visual, audio & performance enhancements:
+        int gpu_backend{1};    // 0:Software (CPU), 1:Hardware GPU (D3D11)
+        int internal_scale{3}; // 1:1x (480x272), 2:2x (960x544), 3:3x (1440x816), 4:4x (1920x1080)
+        bool hd_textures{true};
+        int xbrz_scale{2};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ
+        int shader_preset{2};  // 0:Off, 1:FXAA, 2:Persona Vibrance, 3:CRT Scanlines, 4:Crisp Bloom
+        bool fast_loading{true};
+        int audio_quality{1};  // 0:Standard (44.1k), 1:Hi-Fi Enhanced (48k Soft-Limit)
     };
 
     void load_config();
     void save_config() const;
     void apply_window_and_graphics(bool resize_window);
+    void ensure_active_gpu_backend();
     void apply_framerate_setting();
+    [[nodiscard]] int current_tab_item_count() const noexcept;
     void adjust_menu_item(int index, int delta);
     void activate_menu_item(int index);
     void handle_overlay_mouse_click(float win_x, float win_y);
     void handle_overlay_mouse_move(float win_x, float win_y);
-    void render_overlay();
+    void render_overlay(bool hw_backend);
     [[nodiscard]] std::string config_file_path() const;
 
     std::string base_title_{"Persona 2 (PSP)"};
@@ -96,18 +115,24 @@ private:
     bool log_display_{false};
     bool settings_open_{false};
     bool eat_game_input_{false};
+    int menu_tab_{0}; // 0: Video & Shaders, 1: Speed, Audio & System
     int menu_cursor_{0};
     float ui_scale_{2.0f};
-    float ui_logical_w_{480.0f};
-    float ui_logical_h_{272.0f};
-    std::chrono::steady_clock::time_point last_mouse_move_{};
+    float ui_logical_w_{450.0f};
+    float ui_logical_h_{276.0f};
+    std::chrono::steady_clock::time_point last_ui_activity_{};
     std::chrono::steady_clock::time_point last_pump_{};
     std::uint64_t max_frames_{};
     std::uint64_t presented_frames_{};
     bool dumped_non_black_{false};
     std::uint32_t last_fb_addr_{};
     bool last_fb_was_sync0_{false};
+    std::uint32_t black_frame_streak_{0u};
 
+    std::atomic<std::int64_t> last_disc_io_ms_{0};
+    std::atomic<std::int64_t> last_active_audio_ms_{0};
+
+    psprecomp::GuestMemory *memory_{};
     SDL_Window *window_{};
     SDL_Renderer *renderer_{};
     SDL_Texture *texture_{};
@@ -117,6 +142,9 @@ private:
     SDL_AudioStream *audio_stream_{};
 
     SoftwareGpu gpu_;
+    gpu::D3D11GpuBackend d3d11_gpu_;
+    bool hw_gpu_active_{false};
+
     InputManager input_;
     PadSnapshot last_pad_{};
     std::vector<std::uint32_t> frame_rgba_;
@@ -133,6 +161,11 @@ private:
         std::size_t read_pos{0u};
         std::size_t write_pos{0u};
         std::size_t count{0u};
+        double frac_pos{0.0};
+        float prev_l{0.0f};
+        float prev_r{0.0f};
+        float curr_l{0.0f};
+        float curr_r{0.0f};
     };
     static constexpr std::size_t kAudioChannels = 8u;
 
@@ -145,6 +178,9 @@ private:
     std::array<AudioRing, kAudioChannels> audio_rings_{};
     int master_volume_{100};
     bool audio_muted_{false};
+    int audio_quality_{1};
+    float dc_prev_in_l_{0.0f}, dc_prev_out_l_{0.0f};
+    float dc_prev_in_r_{0.0f}, dc_prev_out_r_{0.0f};
 };
 
 [[nodiscard]] SdlHost &sdl_host();

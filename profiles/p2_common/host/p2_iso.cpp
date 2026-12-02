@@ -77,12 +77,56 @@ std::optional<IsoImage::Entry> IsoImage::find(std::string path) const {
 }
 
 std::size_t IsoImage::read(std::uint64_t offset, std::span<std::uint8_t> output) {
-    if (offset >= size_bytes_) return 0u;
-    const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(output.size(), size_bytes_ - offset));
-    file_.clear();
-    file_.seekg(static_cast<std::streamoff>(offset));
-    file_.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(count));
-    return static_cast<std::size_t>(file_.gcount());
+    if (offset >= size_bytes_ || output.empty()) return 0u;
+    const std::size_t total = static_cast<std::size_t>(std::min<std::uint64_t>(output.size(), size_bytes_ - offset));
+    if (cache_.empty()) cache_.resize(kCacheMaxBlocks);
+
+    std::size_t copied = 0u;
+    while (copied < total) {
+        const std::uint64_t pos = offset + copied;
+        const std::uint64_t block_idx = pos / kCacheBlockSize;
+        const std::size_t in_block = static_cast<std::size_t>(pos % kCacheBlockSize);
+        const std::size_t take = std::min<std::size_t>(total - copied, static_cast<std::size_t>(kCacheBlockSize) - in_block);
+
+        ++cache_serial_;
+        std::size_t slot = SIZE_MAX;
+        if (const auto it = cache_index_.find(block_idx); it != cache_index_.end()) {
+            slot = it->second;
+        } else {
+            // Find an empty or least-recently-used block slot.
+            std::uint64_t oldest_tick = UINT64_MAX;
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                if (cache_[i].block_index == UINT64_MAX) {
+                    slot = i;
+                    break;
+                }
+                if (cache_[i].last_used < oldest_tick) {
+                    oldest_tick = cache_[i].last_used;
+                    slot = i;
+                }
+            }
+            CacheBlock &blk = cache_[slot];
+            if (blk.block_index != UINT64_MAX) cache_index_.erase(blk.block_index);
+            const std::uint64_t block_off = block_idx * kCacheBlockSize;
+            const std::size_t read_len = static_cast<std::size_t>(std::min<std::uint64_t>(kCacheBlockSize, size_bytes_ - block_off));
+            blk.data.resize(read_len);
+            file_.clear();
+            file_.seekg(static_cast<std::streamoff>(block_off));
+            file_.read(reinterpret_cast<char *>(blk.data.data()), static_cast<std::streamsize>(read_len));
+            blk.data.resize(static_cast<std::size_t>(file_.gcount()));
+            blk.block_index = block_idx;
+            cache_index_[block_idx] = slot;
+        }
+
+        CacheBlock &blk = cache_[slot];
+        blk.last_used = cache_serial_;
+        if (in_block >= blk.data.size()) break;
+        const std::size_t avail = std::min<std::size_t>(take, blk.data.size() - in_block);
+        std::copy_n(blk.data.data() + in_block, avail, output.data() + copied);
+        copied += avail;
+        if (avail < take) break;
+    }
+    return copied;
 }
 
 std::vector<std::string> IsoImage::list(std::string directory) const {
