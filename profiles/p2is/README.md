@@ -2,6 +2,8 @@
 
 Greenfield static-recompilation profile for *Persona 2: Innocent Sin* (PSP) built on `TeamGDB/Yakumo`.
 
+See the [shared setup guide](../p2_common/README.md) for PSP save import and the Japanese-voice undub.
+
 ## Quick Start (Once Your Legal `ULUS-10584` ISO Is Ready)
 1. Prepare & decrypt `EBOOT.BIN` -> `profiles/p2is/game/EBOOT.ELF`:
    ```powershell
