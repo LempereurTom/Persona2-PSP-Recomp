@@ -1,0 +1,91 @@
+name: Release Persona 2 Recompiler GUI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Build static Persona2Recompiler.exe
+        shell: msys2 {0}
+        run: |
+          cmake -S . -B out/recompiler-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPSPRECOMP_BUILD_TESTS=OFF \
+            -DPSPRECOMP_BUILD_RECOMPILER_GUI=ON
+          cmake --build out/recompiler-win --target Persona2Recompiler -j 4
+
+      - name: Package Release ZIP
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkgName = "Persona2-PSP-Recompiler-$tag-win64"
+          $stage = "release_stage\$pkgName"
+          New-Item -ItemType Directory -Path "$stage\source" -Force | Out-Null
+
+          git archive --format=zip -o "release_stage\src.zip" HEAD
+          Expand-Archive -Path "release_stage\src.zip" -DestinationPath "$stage\source" -Force
+          Remove-Item "release_stage\src.zip" -ErrorAction SilentlyContinue
+          Remove-Item "$stage\source\site\assets\alpha-video.mp4" -ErrorAction SilentlyContinue
+          Copy-Item "out\recompiler-win\bin\Persona2Recompiler.exe" "$stage\Persona2Recompiler.exe" -Force
+
+          @"
+          Persona 2 (PSP) - Windows PC Port Recompiler & Launcher ($tag)
+          ================================================================
+
+          No copyrighted game files are included in this release.
+          Supply your own legally obtained PSP UMD dump (.iso or plaintext EBOOT.ELF).
+
+          Quick Start:
+          1. Extract this entire folder somewhere permanent (e.g. C:\Games\Persona2-Recompiler\).
+          2. Double-click "Persona2Recompiler.exe".
+          3. Drag & drop your Persona 2 ISO (Innocent Sin ULUS-10584 or Eternal Punishment NPJH-50581)
+             into the window or click Browse.
+          4. Click "Prepare & Recompile" and wait for the native build to complete.
+          5. Click "Launch Game". Press F1 in-game for Resolution, AMD FSR 1.0,
+             60/120 FPS Frame Generation, 1.0x Game Speed Lock, and Audio controls.
+
+          Prerequisites Checked Automatically by the GUI:
+          - MSYS2 UCRT64 (gcc, cmake, ninja, ffmpeg, SDL3) -> Click "Tool Setup Help" inside the GUI
+            for the one-line pacman install command if any tool shows MISSING.
+          - pspdecrypt.exe (only required if your ISO's EBOOT.BIN is encrypted ~PSP).
+          "@ | Set-Content -Path "$stage\README.txt" -Encoding Ascii
+
+          Compress-Archive -Path $stage -DestinationPath "$pkgName.zip" -CompressionLevel Optimal -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Persona 2 (PSP) PC Port Recompiler ${{ github.ref_name }}"
+          body: |
+            Windows GUI Recompiler & Launcher (`Persona2Recompiler.exe`) for **Persona 2: Innocent Sin (`ULUS-10584`)** and **Persona 2: Eternal Punishment (`NPJH-50581`)**.
+
+            - Extract `Persona2-PSP-Recompiler-${{ github.ref_name }}-win64.zip`, launch `Persona2Recompiler.exe`, drag & drop your legally owned PSP ISO or `EBOOT.ELF`, and click **Prepare & Recompile**.
+            - `Persona2Recompiler.exe` is also attached standalone (if placing manually next to or in the same folder as the repository).
+            - Press **`F1`** in-game for Resolution, AMD FSR 1.0, 60/120 FPS Motion Frame Generation, 1.0x Game Speed Lock, VSync, and Audio controls.
+          files: |
+            Persona2-PSP-Recompiler-${{ github.ref_name }}-win64.zip
+            out/recompiler-win/bin/Persona2Recompiler.exe
