@@ -267,15 +267,20 @@ def main(argv: list[str]) -> int:
                 raise ValueError(f"The ISO does not match {args.profile}. Expected: {', '.join(sorted(expected))}.")
             if args.undub_patch:
                 patch = args.undub_patch.resolve(strict=True)
-                decoder = args.xdelta3 or shutil.which("xdelta3")
-                if not decoder:
+                decoder_candidate = args.xdelta3 or shutil.which("xdelta3")
+                if not decoder_candidate:
                     raise ValueError("xdelta3 was not found. Pass --xdelta3 or add it to PATH.")
+                decoder_path = Path(decoder_candidate).expanduser().resolve(strict=True)
+                if decoder_path.name.lower() not in {"xdelta3", "xdelta3.exe"}:
+                    raise ValueError("--xdelta3 must point to an xdelta3 executable.")
+                if not os.access(decoder_path, os.X_OK):
+                    raise ValueError("xdelta3 is not executable.")
                 if iso_disc_id(source) != "ULUS10584":
                     raise ValueError("The undub patch requires an unpatched USA ULUS-10584 ISO.")
                 game_dir.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(prefix=".p2is-undub-", dir=game_dir) as temporary:
                     patched = Path(temporary) / "undub.iso"
-                    subprocess.run([decoder, "-d", "-s", str(source), str(patch), str(patched)], check=True)
+                    subprocess.run([str(decoder_path), "-d", "-s", str(source), str(patch), str(patched)], check=True)
                     if iso_disc_id(patched) != "ULUS10584":
                         raise ValueError("The patched ISO must still identify as ULUS-10584.")
                     result = prepare_iso(args, patched, game_dir)
