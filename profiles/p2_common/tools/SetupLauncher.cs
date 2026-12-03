@@ -302,6 +302,7 @@ internal sealed class SetupLauncher : Form
             using (Process inspector = Process.Start(Command(Inspector, "--inspect-iso " + Quote(path))))
             {
                 result = inspector.StandardOutput.ReadToEnd();
+                result = Regex.Replace(result, @"\bdisc_id=([A-Z0-9]+)-([0-9]+)\b", "disc_id=$1$2");
                 inspector.WaitForExit();
                 return inspector.ExitCode == 0 && result.StartsWith("valid=1", StringComparison.Ordinal);
             }
