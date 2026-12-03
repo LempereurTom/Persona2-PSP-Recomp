@@ -380,6 +380,17 @@ internal sealed class SetupLauncher : Form
             }
             else
             {
+                if (progress.Value >= 66 && progress.Value < 94)
+                {
+                    Match ninja = Regex.Match(e.Data, @"^\[(\d+)/(\d+)\]");
+                    int done, total;
+                    if (ninja.Success && int.TryParse(ninja.Groups[1].Value, out done) &&
+                        int.TryParse(ninja.Groups[2].Value, out total) && total > 0 && done <= total)
+                    {
+                        progress.Value = Math.Max(progress.Value, 66 + done * 27 / total);
+                        status.Text = "Building the Windows game (" + done + " of " + total + ")";
+                    }
+                }
                 if (log.TextLength > 65000)
                 {
                     log.Select(0, 12000);
