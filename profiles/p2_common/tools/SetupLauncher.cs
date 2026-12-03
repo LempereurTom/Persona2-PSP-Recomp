@@ -78,7 +78,7 @@ internal sealed class SetupLauncher : Form
         ForeColor = Foreground;
         Font = new Font("Segoe UI", 10);
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(820, 700);
+        MinimumSize = new Size(820, 745);
         ClientSize = new Size(930, 720);
         AutoScaleMode = AutoScaleMode.Dpi;
 
@@ -100,7 +100,7 @@ internal sealed class SetupLauncher : Form
         AddCover(art, "p2ep", "Eternal Punishment");
         root.Controls.Add(art, 0, 1);
 
-        var form = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(0, 0, 0, 0), AutoScroll = true };
+        var form = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
         form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.Controls.Add(form, 1, 1);
         AddPicker(form, "PSP game dump", dump, "Choose ISO", ChooseDump);
@@ -152,7 +152,7 @@ internal sealed class SetupLauncher : Form
         log.BackColor = PanelColor;
         log.ForeColor = Secondary;
         log.BorderStyle = BorderStyle.None;
-        log.Height = 145;
+        log.Height = 92;
         log.Margin = new Padding(0, 10, 0, 0);
         log.Dock = DockStyle.Top;
         form.Controls.Add(log);

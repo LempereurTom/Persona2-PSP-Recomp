@@ -15,6 +15,13 @@ class SetupBuildTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
 
+    def test_tool_paths_require_the_expected_executable_name(self):
+        trusted = self.home / "cmake.exe"
+        trusted.touch()
+        self.assertEqual(setup.validate_executable(trusted, {"cmake.exe"}, "compiler"), trusted.resolve())
+        with self.assertRaisesRegex(ValueError, "must point to"):
+            setup.validate_executable(trusted, {"ninja.exe"}, "build tool")
+
     def test_disc_and_patch_compatibility(self):
         self.assertEqual(setup.edition("ULUS10584", {"portraits", "theatre"}),
                          ("p2is", {"portraits", "is-hd", "theatre"}))
