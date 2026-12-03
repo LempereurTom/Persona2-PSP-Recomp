@@ -97,7 +97,16 @@ class SetupTests(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("P2_TEST_XDELTA3") or shutil.which("xdelta3"), "xdelta3 is unavailable")
     def test_full_undub_setup_uses_patched_iso(self):
-        xdelta3 = os.getenv("P2_TEST_XDELTA3") or shutil.which("xdelta3")
+        env_xdelta3 = os.getenv("P2_TEST_XDELTA3")
+        if env_xdelta3:
+            xdelta3_path = Path(env_xdelta3).expanduser().resolve()
+            if not (xdelta3_path.is_file() and os.access(xdelta3_path, os.X_OK)):
+                self.skipTest("P2_TEST_XDELTA3 must point to an existing executable")
+            xdelta3 = str(xdelta3_path)
+        else:
+            xdelta3 = shutil.which("xdelta3")
+            if not xdelta3:
+                self.skipTest("xdelta3 is unavailable")
         base, modified, delta = (self.root / n for n in ("base.iso", "modified.iso", "undub.xdelta"))
         make_iso(base, "ULUS-10584", b"old audio fixture")
         make_iso(modified, "ULUS-10584", b"new audio fixture")
