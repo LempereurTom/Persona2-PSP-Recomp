@@ -1,15 +1,17 @@
-# Persona 2 PSP Recompilation for Windows
+<h1 align="center">Persona 2 on Windows</h1>
 
 <p align="center">
   <img src="docs/images/p2is_cover.jpg" alt="Persona 2: Innocent Sin cover" width="230" />
   <img src="docs/images/p2ep_cover.jpg" alt="Persona 2: Eternal Punishment cover" width="230" />
 </p>
 
-Build native Windows versions of **Persona 2: Innocent Sin** and **Persona 2: Eternal Punishment** from your own PSP disc dumps. The launcher detects the disc edition, downloads the build tools, and applies the patches you select.
+Return to Sumaru City in **Persona 2: Innocent Sin** and **Persona 2: Eternal Punishment**. Build both PSP titles as native Windows games from your own disc dumps, bring your saves, and choose which patches to play with.
 
 **[Download the v1.2 Windows prerelease](https://github.com/Saumayd/Persona2-PSP-Recomp/releases/tag/v1.2)** · [Setup guide](profiles/p2_common/WINDOWS_SETUP.md) · [Upgrade the first Innocent Sin ZIP](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
 
-## Build and play
+[Quick start](#quick-start) · [Supported discs](#supported-discs-and-optional-add-ons) · [Graphics](#graphics-and-controls) · [Saves](#saves-and-upgrades) · [Troubleshooting](#troubleshooting)
+
+## Quick start
 
 1. On 64-bit Windows 10 or 11, extract the entire **Persona2-PSP-Recompiler-v1.2-win64.zip** and open **Persona2Recompiler.exe**.
 2. Choose your PSP ISO. Optionally choose a PSP save slot, a `SAVEDATA` folder, or a memory-stick backup. The launcher shows compatible patches for the detected disc.
@@ -17,6 +19,15 @@ Build native Windows versions of **Persona 2: Innocent Sin** and **Persona 2: Et
 4. Select **Play last build**. Use **Open build folder** to find the executable, its settings, and local saves.
 
 The build cache is under `%LOCALAPPDATA%\Persona2Recompiler`. Building the same disc with the same patches reuses the existing game folder and preserves occupied save slots. Setup logs are in `Setup.log` in that directory.
+
+## Pick your replay
+
+| I want to... | What to select |
+| --- | --- |
+| Hear the Japanese voice cast in *Innocent Sin* | Choose the undub with the North American ISO. |
+| Play the bonus stories in *Innocent Sin* | Choose Climax Theatre. Bring your original DLC quest files for **Imported Films**. The North American build can combine Theatre and the undub. |
+| Play *Eternal Punishment* in English | Select the translation for an `NPJH-50581` dump, or use an already translated ISO. |
+| Refresh the interface and button art | Choose the visual packs for your disc and enable **HD Textures** in the **F1** menu. |
 
 ## Supported discs and optional add-ons
 
@@ -36,6 +47,25 @@ Keyboard and SDL3-compatible controllers are supported. Use a hardware renderer 
 ## Saves and upgrades
 
 The launcher imports matching PSP saves and saves from the original Windows build. To upgrade that first Innocent Sin ZIP, extract it and select its `game/disc.iso` and `game/ms0` in the launcher. [File-by-file upgrade guide](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
+
+### Find your files
+
+| File or folder | Where to look |
+| --- | --- |
+| Game executable | **Open build folder** in the launcher |
+| Preferences | `p2_config.ini` beside the executable |
+| Save slots | `game/ms0/PSP/SAVEDATA` inside the build |
+| Installed mods | `game/mods` inside the build |
+| Setup log | `%LOCALAPPDATA%\Persona2Recompiler\Setup.log` |
+
+Back up the whole `SAVEDATA` folder so each slot keeps its metadata. Changing your patch selection can create a separate build folder. Check which edition you are opening before restoring saves.
+
+## Troubleshooting
+
+- **My patch is missing.** Check the detected disc ID against the compatibility table. The launcher shows options for the selected edition.
+- **Imported Films is missing or incomplete.** Check that the original quest folder has all eight numbered files and `PARAM.PBP`, then rebuild with Climax Theatre selected.
+- **The texture pack is installed but the artwork looks the same.** Enable **HD Textures** and select D3D11, Vulkan, or D3D12. For custom button art, also set **Prompt Style** to **PSP Original**.
+- **The build stopped.** Open `Setup.log` and check the last step. Include the disc ID, selected patches, and relevant log lines in a [bug report](https://github.com/Saumayd/Persona2-PSP-Recomp/issues).
 
 ## Verification and development
 
