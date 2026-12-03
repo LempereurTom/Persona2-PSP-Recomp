@@ -1,112 +1,46 @@
-# Persona 2: Innocent Sin & Eternal Punishment — PSP Static Recompilation (Windows PC Port)
+# Persona 2 PSP Recompilation for Windows
 
 <p align="center">
-  <img src="docs/images/p2is_cover.jpg" alt="Persona 2: Innocent Sin" width="280" />
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="docs/images/p2ep_cover.jpg" alt="Persona 2: Eternal Punishment" width="280" />
+  <img src="docs/images/p2is_cover.jpg" alt="Persona 2: Innocent Sin cover" width="230" />
+  <img src="docs/images/p2ep_cover.jpg" alt="Persona 2: Eternal Punishment cover" width="230" />
 </p>
 
-A native Windows PC port of the **Persona 2 Duology** — **Persona 2: Innocent Sin (`ULUS-10584`)** and **Persona 2: Eternal Punishment (`NPJH-50581`, with English translation patch support)** — built through ahead-of-time PSP static recompilation (`psp_recomp`), a custom HLE PSP kernel/media/GE runtime, native Discord Rich Presence, and an SDL3 host frontend. Each game's MIPS binary is translated into C++, compiled natively for Windows, and linked against our PSP system/graphics/audio host runtime — without using an emulator CPU interpreter or JIT.
+Build native Windows versions of **Persona 2: Innocent Sin** and **Persona 2: Eternal Punishment** from your own PSP disc dumps. The launcher detects the disc edition, downloads the build tools, and applies the patches you select.
 
-> **No game assets are included in this repository.** You must supply a legally obtained PSP dump of *Persona 2: Innocent Sin* (`ULUS-10584`) or *Persona 2: Eternal Punishment* (`NPJH-50581`) to extract, generate, and play.
+**[Download the v1.2 Windows prerelease](https://github.com/Saumayd/Persona2-PSP-Recomp/releases/tag/v1.2)** · [Setup guide](profiles/p2_common/WINDOWS_SETUP.md) · [Upgrade the first Innocent Sin ZIP](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
 
----
+## Build and play
 
-## Build and play on Windows
+1. On 64-bit Windows 10 or 11, extract the entire **Persona2-PSP-Recompiler-v1.2-win64.zip** and open **Persona2Recompiler.exe**.
+2. Choose your PSP ISO. Optionally choose a PSP save slot, a `SAVEDATA` folder, or a memory-stick backup. The launcher shows compatible patches for the detected disc.
+3. Select your patches and click **Build game**. The first build needs internet access and downloads about 300 MB of compiler packages before optional add-ons.
+4. Select **Play last build**. Use **Open build folder** to find the executable, its settings, and local saves.
 
-Download the Windows recompiler from [GitHub Releases](https://github.com/Saumayd/Persona2-PSP-Recomp/releases) and extract it. Open **Persona2Recompiler.exe**, choose your PSP ISO and any save folder, then select the patches you want. The launcher downloads the build tools and applies the selected patches on your PC.
+The build cache is under `%LOCALAPPDATA%\Persona2Recompiler`. Building the same disc with the same patches reuses the existing game folder and preserves occupied save slots. Setup logs are in `Setup.log` in that directory.
 
-[Setup instructions and supported discs](profiles/p2_common/WINDOWS_SETUP.md) · [Upgrade the first Innocent Sin ZIP](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
+## Supported discs and optional add-ons
 
-## Key Features (Windows Port)
+| Game | Disc IDs recognized by the launcher | Optional add-ons |
+| --- | --- | --- |
+| **Innocent Sin** | `ULUS-10584`, `ULES-01557`, `NPJH-50329`, `ULJM-05759` | Japanese voices (undub), HD interface, portraits, and Xbox prompts for `ULUS-10584`. Climax Theatre for `ULUS-10584` and `ULES-01557`. |
+| **Eternal Punishment** | `NPJH-50581`, `ULJM-06081` | English translation for `NPJH-50581`, plus PPSSPP HD textures, Xbox prompts, and the HD opening. You can also build from an already translated ISO. |
 
-### Playability & Optimization
-- **Ahead-of-Time Static Recompilation (`p2is` & `p2ep`):** Native C++ AOT compilation (`214` units / `10,610` functions for *Innocent Sin*; `237` units / `12,418` functions for *Eternal Punishment*) with targeted hot-unit `-O2` + `-Og` optimization and `-O3` host code.
-- **Template-Specialized Software GPU:** Direct target-surface caching and compile-time specialized pixel/sprite/triangle paths in `profiles/p2_common/host/p2_soft_gpu.{hpp,cpp}`.
-- **Native Audio Engine:** 8-channel summing mixer in SDL3 (`p2_sdl_host.cpp`) combining **FFmpeg ATRAC3 / ATRAC3+ (`sceAtrac`)** BGM streams with **`sceSasCore`** SFX and voice synthesis.
-- **Discord Rich Presence & Native Game Metadata:** Automatic Discord Desktop IPC detection (`p2_discord_rpc.cpp`), embedded Windows icons & version info (`p2is.rc` / `p2ep.rc`), and an in-game `Discord RPC` toggle.
-- **Standalone Clean-`PATH` Distribution:** Copies all required SDL3, FFmpeg, and MinGW/UCRT64 runtime DLLs directly beside `p2is.exe` / `p2ep.exe`.
+For **all eight Imported Films**, select Climax Theatre and supply your original memory-stick copy with `PSP/GAME/NPJH50329`. The launcher can also find that quest folder beside the ISO. It must contain `PARAM.PBP` and `quest01.EDAT` through `quest08.EDAT`. [Mod sources, credits, and manual setup](profiles/p2_common/README.md#optional-mods-on-windows)
 
-### Frame Generation, Upscaling & Simulation Pacing
-- **Decoupled Simulation & Display FPS:** Lock game simulation logic to **`1.0x Normal (30 Hz)`** while running display output at **`30 FPS`**, **`60 FPS`**, **`120 FPS`**, or **`Unlocked`** without speeding up gameplay or animations (or switch `Game Sim Speed` to **`Unlocked`** in the menu when desired).
-- **Frame Generation (`profiles/p2_common/host/p2_postprocess.cpp`):**
-  - **`Motion Smooth (Auto)`**: 16×16 block-matching motion estimation and synthesis with static UI/text guards and scene-cut protection for smooth `60 Hz` / `120 Hz` motion.
-  - **`Blend Smooth`**: Lightweight temporal blending fallback.
-  - **`Off`**: Native 30 Hz presentation cadence.
-- **AMD FidelityFX™ FSR 1.0 Upscaling:** Multi-threaded 12-tap **EASU** (Edge-Adaptive Spatial Upscaling) + 5-tap **RCAS** (Robust Contrast-Adaptive Sharpening) with **`FSR 1.0 (Balanced)`** and **`FSR 1.0 (Ultra Crisp)`** presets alongside `Nearest` and `Linear`.
+## Graphics and controls
 
-### Controls & In-Game Settings Menu (`F1`)
-- **Full Input Support:** Plug-and-play SDL3 support for **Xbox, PlayStation, and standard Bluetooth controllers**, plus full **Keyboard** bindings and optional **Mouse Analog Stick** control.
-- **In-Game Settings Overlay (`F1`):** Persistent settings saved to `p2_config.ini` next to the executable:
-  - `Resolution` (`480x272` up to `2560x1440`), `Window Mode` (Windowed / Fullscreen), `Scaling` (Aspect Fit / Integer Scale / Stretch)
-  - `Upscaler / FSR`, `Frame Gen`, `Display FPS`, `Game Sim Speed`, `VSync`, `FPS Overlay`
-  - `Audio Volume` (`0–100%`), `Mute Audio`, `Reset Defaults`
+Press **F1** to switch between Software, Direct3D 11, Vulkan, and Direct3D 12. The menu also controls frame generation, HD textures, resolution, upscaling, VSync, and the display frame rate. Use the 30 Hz simulation lock to keep normal game speed while changing the display rate. Settings are stored in `p2_config.ini` beside the game executable.
 
-| Gamepad / Action | Default Keyboard Binding |
-| --- | --- |
-| D-Pad | Arrow Keys |
-| Analog Stick | `W` / `A` / `S` / `D` |
-| Cross (`✕`) | `Z` / `Space` |
-| Circle (`○`) | `X` / `Backspace` / `Esc` |
-| Square (`□`) | `C` |
-| Triangle (`△`) | `V` |
-| `L` / `R` Triggers | `Q` / `E` |
-| `Start` / `Select` | `Enter` / `Tab` |
-| Open Settings Menu | `F1` |
+Keyboard and SDL3-compatible controllers are supported. Use a hardware renderer with **HD Textures** enabled for the visual packs. Select **PSP Original** for Prompt Style to let an installed prompt pack supply its own artwork.
 
----
+## Saves and upgrades
 
-## Project Layout
+The launcher imports matching PSP saves and saves from the original Windows build. To upgrade that first Innocent Sin ZIP, extract it and select its `game/disc.iso` and `game/ms0` in the launcher. [File-by-file upgrade guide](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
 
-| Path | Description |
-| --- | --- |
-| `profiles/p2_common/` | Shared HLE PSP kernel, I/O (`disc.iso` / `ms0`), GE/software GPU, ATRAC3+ / SasCore audio, SDL3 host, input manager, FSR 1.0 & Frame Gen |
-| `profiles/p2is/` | *Persona 2: Innocent Sin* (`ULUS-10584`) build profile, TOML analysis config, and prepare/generate scripts |
-| `profiles/p2ep/` | *Persona 2: Eternal Punishment* (`NPJH-50581`) build profile, TOML analysis config, and prepare/generate scripts |
-| `tools/` & `src/` | `psp_analyze`, `psp_recomp`, and `psprecomp_core` runtime |
-| `PERSONA2_SETUP.md` | Full Windows toolchain & dump preparation guide |
+## Verification and development
 
----
+Both games were rebuilt and startup-tested on Windows for v1.2. Live switching through all four renderers was verified in bounded runs. The six disc IDs were checked with recognition fixtures. Eternal Punishment testing used an already translated disc, so applying the translation to a clean Japanese dump still needs verification. [Full release notes](https://github.com/Saumayd/Persona2-PSP-Recomp/releases/tag/v1.2)
 
-## Building from Source (Windows MSYS2 UCRT64)
+For manual builds, see the [source setup guide](PERSONA2_SETUP.md). The title profiles are in [profiles/p2is](profiles/p2is) and [profiles/p2ep](profiles/p2ep), with shared PSP runtime and rendering code in [profiles/p2_common](profiles/p2_common).
 
-See [PERSONA2_SETUP.md](PERSONA2_SETUP.md) for the complete prerequisite list (`CMake`, `Ninja`, `MSYS2 UCRT64 GCC`, `SDL3`, `FFmpeg`, `pspdecrypt`).
-
-### 1. Prepare Your Legal Game Dump
-Place your legally dumped *Persona 2: Innocent Sin* (`ULUS-10584`) ISO somewhere local, then run:
-```powershell
-.\profiles\p2is\scripts\prepare_game.ps1 -IsoPath "PATH\TO\Persona2_IS_ULUS10584.iso" -ExtractUsrdir
-```
-
-### 2. Configure, Generate AOT C++, and Build
-```powershell
-cmake -S . -B out\p2is-win -G Ninja `
-  -DCMAKE_BUILD_TYPE=Release `
-  -DPSPRECOMP_PROFILE=p2is `
-  -DPSPRECOMP_GENERATED_OPT_LEVEL=g `
-  -DPSPRECOMP_GENERATED_JOBS=6 `
-  -DPSPRECOMP_AOT_PRODUCTION_FASTPATHS=ON `
-  -DCMAKE_PREFIX_PATH="C:/Users/<USER>/Projects/deps/SDL3-3.4.16;C:/msys64/ucrt64"
-
-.\profiles\p2is\scripts\generate.ps1 -BuildDir "out\p2is-win"
-cmake --build out\p2is-win -j 8
-```
-
-### 3. Verify & Run
-```powershell
-ctest --test-dir out\p2is-win --output-on-failure
-.\out\p2is-win\bin\p2is.exe .\profiles\p2is\game
-```
-
----
-
-## Legal Disclaimer
-
-**Persona 2: Innocent Sin** and **Persona 2: Eternal Punishment** are trademarks of ATLUS / SEGA. PlayStation and PSP are registered trademarks of Sony Interactive Entertainment Inc.
-
-This open-source repository contains **only original reimplementation, tooling, and recompilation code** (`LICENSE`: MIT). It does not contain or distribute any copyrighted game binaries, disc images (`*.iso`), decrypted executables (`EBOOT.ELF`), audio/video assets, save files, or PSP firmware keys. Users are solely responsible for supplying assets from their own legally obtained copy.
-
-## Acknowledgements
-
-- Built upon the **[Yakumo](https://github.com/TeamGDB/Yakumo)** PSP static recompilation framework (`MIT License`, Copyright © 2026 PSPRecomp & Yakumo contributors).
-- **AMD FidelityFX™ FSR 1.0** EASU/RCAS spatial upscaling concepts.
+The project builds on the [Yakumo PSP recompilation framework](https://github.com/TeamGDB/Yakumo). Repository code is available under the [MIT license](LICENSE). Bring your own PSP disc dumps and saves. Persona 2 belongs to ATLUS/SEGA.
