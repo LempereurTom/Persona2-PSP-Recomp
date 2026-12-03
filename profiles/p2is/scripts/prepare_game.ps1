@@ -5,6 +5,8 @@ param(
     [string]$PspSaves = "",
     [string]$UndubPatch = "",
     [string]$Xdelta3Path = "",
+    [string]$TheatreQuests = "",
+    [switch]$ClimaxTheatre,
     [switch]$ExtractUsrdir
 )
 
@@ -17,6 +19,8 @@ if ($IsoPath) { $pyArgs += @("--iso", $IsoPath) }
 if ($PspSaves) { $pyArgs += @("--psp-saves", $PspSaves) }
 if ($UndubPatch) { $pyArgs += @("--undub-patch", $UndubPatch) }
 if ($Xdelta3Path) { $pyArgs += @("--xdelta3", $Xdelta3Path) }
+if ($ClimaxTheatre) { $pyArgs += "--climax-theatre" }
+if ($TheatreQuests) { $pyArgs += @("--theatre-quests", $TheatreQuests) }
 if ($PspDecryptPath) { $pyArgs += @("--pspdecrypt", $PspDecryptPath) }
 if ($ExtractUsrdir) { $pyArgs += "--extract-usrdir" }
 
