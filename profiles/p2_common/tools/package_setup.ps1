@@ -22,7 +22,8 @@ try {
     $tracked = Join-Path $stage "tracked.zip"
     & git -C $root archive --prefix=source/ --format=zip -o $tracked HEAD -- . ':(exclude)site/assets/alpha-video.mp4'
     if ($LASTEXITCODE -ne 0) { throw "Git could not create the source snapshot." }
-    Expand-Archive -LiteralPath $tracked -DestinationPath $stage
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($tracked, $stage)
     Remove-Item -LiteralPath $tracked
     $source = Join-Path $stage "source"
     Copy-Item -LiteralPath (Join-Path $source "profiles/p2_common/WINDOWS_SETUP.md") -Destination (Join-Path $stage "Start here.md")
@@ -34,7 +35,6 @@ try {
     $verification = Start-Process -FilePath $launcher -ArgumentList "--check" -PassThru -Wait -WindowStyle Hidden
     if ($verification.ExitCode -ne 0) { throw "The setup package failed its content check." }
 
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $pending = "$archive.partial"
     try {
         [IO.Compression.ZipFile]::CreateFromDirectory($stage, $pending)
