@@ -1,4 +1,4 @@
-#include "p2_vulkan_gpu.hpp"
+#include "p2_sdl_gpu.hpp"
 #include "p2_prompt_glyphs.hpp"
 #include "p2_soft_gpu.hpp"
 #include "p2_texture_decode.hpp"
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <unordered_map>
 
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
@@ -23,6 +24,14 @@
 #include "p2_post_frag_spv.hpp"
 #include "p2_ui_vert_spv.hpp"
 #include "p2_ui_frag_spv.hpp"
+#if defined(P2_HAS_D3D12_GPU)
+#include "p2_ge_vert_dxil.hpp"
+#include "p2_ge_frag_dxil.hpp"
+#include "p2_post_vert_dxil.hpp"
+#include "p2_post_frag_dxil.hpp"
+#include "p2_ui_vert_dxil.hpp"
+#include "p2_ui_frag_dxil.hpp"
+#endif
 #endif
 
 namespace p2_psp::gpu {
@@ -30,11 +39,11 @@ namespace {
 
 constexpr std::uint32_t kNativeW = 480u;
 constexpr std::uint32_t kNativeH = 272u;
-constexpr std::size_t kMaxVkTextures = 768u;
+constexpr std::size_t kMaxTextures = 768u;
 
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
 
-constexpr std::array<std::array<std::uint8_t, 8>, 95> kVkFont8x8{{
+constexpr std::array<std::array<std::uint8_t, 8>, 95> kFont8x8{{
     {{0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}}, {{0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00}},
     {{0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00}}, {{0x24,0x7E,0x24,0x24,0x7E,0x24,0x00,0x00}},
     {{0x18,0x3E,0x58,0x3C,0x1A,0x7C,0x18,0x00}}, {{0x62,0x64,0x08,0x10,0x26,0x46,0x00,0x00}},
@@ -85,28 +94,28 @@ constexpr std::array<std::array<std::uint8_t, 8>, 95> kVkFont8x8{{
     {{0x00,0x32,0x4C,0x00,0x00,0x00,0x00,0x00}},
 }};
 
-struct VkGeVertex {
+struct SdlGeVertex {
     float x, y, z, w;
     float u, v;
     std::uint32_t col;
 };
 
-struct VkPostVertex {
+struct SdlPostVertex {
     float x, y, u, v;
 };
 
-struct VkUiVertex {
+struct SdlUiVertex {
     float x, y, u, v;
     std::uint32_t col;
 };
 
-struct VkGeConstants {
+struct SdlGeConstants {
     std::uint32_t flags0[4]{};
     std::uint32_t flags1[4]{};
     float tex_xform[4]{1.0f, 1.0f, 0.0f, 0.0f};
 };
 
-struct VkPostConstants {
+struct SdlPostConstants {
     float src_info[4]{};
     float out_info[4]{};
     float fsr_info[4]{};
@@ -149,7 +158,7 @@ struct QueuedGeDraw {
     SDL_GPUTexture *tex{};
     bool use_linear{};
     bool clamp_uv{};
-    VkGeConstants ubo{};
+    SdlGeConstants ubo{};
 };
 
 std::array<float, 16> mul_mat4(const std::array<float, 16> &a, const std::array<float, 16> &b) {
@@ -220,7 +229,7 @@ SDL_GPUBlendOp map_vk_blend_op(std::uint32_t eq) noexcept {
 
 } // namespace
 
-struct VulkanGpuBackend::Impl {
+struct SdlGpuBackend::Impl {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     SDL_Window *window{};
     SDL_GPUDevice *dev{};
@@ -290,9 +299,9 @@ struct VulkanGpuBackend::Impl {
     std::unordered_map<std::uint32_t, CachedVkTexture> dynamic_textures;
     std::unordered_map<std::uint32_t, std::pair<std::uint64_t, int>> tex_churn;
     std::unordered_map<std::uint32_t, VkRenderTarget> targets;
-    std::vector<VkGeVertex> queued_verts;
+    std::vector<SdlGeVertex> queued_verts;
     std::vector<QueuedGeDraw> queued_draws;
-    std::vector<VkUiVertex> ui_verts;
+    std::vector<SdlUiVertex> ui_verts;
     std::vector<std::uint32_t> xbrz_scratch;
 
     SDL_GPUCommandBuffer *frame_cmd{};
@@ -411,13 +420,13 @@ struct VulkanGpuBackend::Impl {
 
         SDL_GPUVertexBufferDescription vb_desc{};
         vb_desc.slot = 0;
-        vb_desc.pitch = sizeof(VkGeVertex);
+        vb_desc.pitch = sizeof(SdlGeVertex);
         vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
 
         SDL_GPUVertexAttribute attrs[3]{};
-        attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, static_cast<Uint32>(offsetof(VkGeVertex, x))};
-        attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VkGeVertex, u))};
-        attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, static_cast<Uint32>(offsetof(VkGeVertex, col))};
+        attrs[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, static_cast<Uint32>(offsetof(SdlGeVertex, x))};
+        attrs[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(SdlGeVertex, u))};
+        attrs[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, static_cast<Uint32>(offsetof(SdlGeVertex, col))};
 
         SDL_GPUColorTargetDescription ct{};
         ct.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -469,18 +478,16 @@ struct VulkanGpuBackend::Impl {
             churn_entry.first = base_key;
             if (churn_entry.second < 10) ++churn_entry.second;
         }
-        const bool is_video_or_dynamic = (churn_entry.second >= 2) ||
-            (tex.width >= 480u && tex.height >= 240u && tex.format == TextureFormat::Rgba8888);
-
-        HdTextureImage hd_img{};
+        const bool is_video = tex.width >= 480u && tex.height >= 240u && tex.format == TextureFormat::Rgba8888;
+        const bool is_render_target = targets.contains(norm_addr);
+        const HdTextureImage *hd_img = nullptr;
         std::uint64_t pack_id = 0u;
-        bool has_hd = false;
-        if (!is_video_or_dynamic && cfg.hd_textures && pack.has_entries()) {
-            has_hd = pack.lookup_or_queue(memory, tex, nullptr, hd_img, pack_id);
+        if (!is_video && !is_render_target && cfg.hd_textures && pack.has_entries()) {
+            hd_img = pack.lookup_or_queue(memory, tex, pack_id);
         }
 
-        const bool is_render_target = (targets.find(norm_addr) != targets.end());
-        const bool eligible_2d = !is_video_or_dynamic && !has_hd && !is_render_target && tex.width <= 512u && tex.height <= 512u;
+        const bool is_video_or_dynamic = hd_img == nullptr && (is_video || churn_entry.second >= 2);
+        const bool eligible_2d = !is_video_or_dynamic && hd_img == nullptr && !is_render_target && tex.width <= 512u && tex.height <= 512u;
         const int active_xbrz = (cfg.xbrz_scale >= 2 && eligible_2d) ? cfg.xbrz_scale : 0;
         const bool active_hd_detail = (cfg.hd_textures && active_xbrz == 0 && eligible_2d);
         const std::uint64_t cache_key = base_key ^ (static_cast<std::uint64_t>(active_xbrz) << 58u) ^
@@ -523,10 +530,10 @@ struct VulkanGpuBackend::Impl {
         const std::uint32_t *upload_ptr = nullptr;
         int upload_w = tex.width;
         int upload_h = tex.height;
-        if (has_hd && !hd_img.pixels.empty()) {
-            upload_ptr = hd_img.pixels.data();
-            upload_w = hd_img.width;
-            upload_h = hd_img.height;
+        if (hd_img != nullptr && !hd_img->pixels.empty()) {
+            upload_ptr = hd_img->pixels.data();
+            upload_w = hd_img->width;
+            upload_h = hd_img->height;
         } else {
             if (!decode_texture(memory, tex, raw_rgba) || raw_rgba.empty()) return nullptr;
             pack.maybe_dump_texture(memory, tex, raw_rgba.data());
@@ -545,7 +552,7 @@ struct VulkanGpuBackend::Impl {
             }
         }
 
-        if (textures.size() >= kMaxVkTextures) {
+        if (textures.size() >= kMaxTextures) {
             auto oldest = std::min_element(textures.begin(), textures.end(),
                 [](const auto &a, const auto &b) { return a.second.last_used < b.second.last_used; });
             if (oldest != textures.end()) {
@@ -580,7 +587,7 @@ struct VulkanGpuBackend::Impl {
             queued_verts.clear();
             return;
         }
-        const std::uint32_t vb_bytes = static_cast<std::uint32_t>(queued_verts.size() * sizeof(VkGeVertex));
+        const std::uint32_t vb_bytes = static_cast<std::uint32_t>(queued_verts.size() * sizeof(SdlGeVertex));
         if (ge_vb == nullptr || ge_vb_bytes < vb_bytes) {
             if (ge_vb != nullptr) SDL_ReleaseGPUBuffer(dev, ge_vb);
             SDL_GPUBufferCreateInfo bi{};
@@ -666,15 +673,15 @@ struct VulkanGpuBackend::Impl {
 #endif
 };
 
-VulkanGpuBackend::VulkanGpuBackend() : impl_(new Impl()) {}
+SdlGpuBackend::SdlGpuBackend() : impl_(new Impl()) {}
 
-VulkanGpuBackend::~VulkanGpuBackend() {
+SdlGpuBackend::~SdlGpuBackend() {
     shutdown();
     delete impl_;
     impl_ = nullptr;
 }
 
-bool VulkanGpuBackend::active() const noexcept {
+bool SdlGpuBackend::active() const noexcept {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     return impl_ != nullptr && impl_->dev != nullptr;
 #else
@@ -682,23 +689,31 @@ bool VulkanGpuBackend::active() const noexcept {
 #endif
 }
 
-bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_title, const HwGpuSettings &settings) {
+bool SdlGpuBackend::initialize(SDL_Window *window, const std::string &game_title, const HwGpuSettings &settings,
+    SdlGpuDriver driver) {
     shutdown();
     settings_ = settings;
     settings_.internal_scale = std::clamp(settings_.internal_scale, 1, 4);
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)window;
     (void)game_title;
+    (void)driver;
     return false;
 #else
     if (window == nullptr) return false;
-    SDL_GPUDevice *dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    const bool d3d12 = driver == SdlGpuDriver::Direct3D12;
+#if !defined(P2_HAS_D3D12_GPU)
+    if (d3d12) return false;
+#endif
+    const char *driver_name = d3d12 ? "direct3d12" : "vulkan";
+    const auto shader_format = d3d12 ? SDL_GPU_SHADERFORMAT_DXIL : SDL_GPU_SHADERFORMAT_SPIRV;
+    SDL_GPUDevice *dev = SDL_CreateGPUDevice(shader_format, false, driver_name);
     if (dev == nullptr) {
-        std::cerr << "[vulkan] SDL_CreateGPUDevice(vulkan) failed: " << SDL_GetError() << "\n";
+        std::cerr << "[" << driver_name << "] SDL_CreateGPUDevice failed: " << SDL_GetError() << '\n';
         return false;
     }
     if (!SDL_ClaimWindowForGPUDevice(dev, window)) {
-        std::cerr << "[vulkan] SDL_ClaimWindowForGPUDevice failed: " << SDL_GetError() << "\n";
+        std::cerr << "[" << driver_name << "] SDL_ClaimWindowForGPUDevice failed: " << SDL_GetError() << '\n';
         SDL_DestroyGPUDevice(dev);
         return false;
     }
@@ -713,38 +728,52 @@ bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_ti
     out_w_ = std::max(w, 1);
     out_h_ = std::max(h, 1);
 
-    const auto make_shader = [&](const unsigned char *code, std::size_t bytes, SDL_GPUShaderStage stage,
+    std::array<std::span<const std::byte>, 6> shaders{
+        std::as_bytes(std::span{kGeVertSpv}), std::as_bytes(std::span{kGeFragSpv}),
+        std::as_bytes(std::span{kPostVertSpv}), std::as_bytes(std::span{kPostFragSpv}),
+        std::as_bytes(std::span{kUiVertSpv}), std::as_bytes(std::span{kUiFragSpv}),
+    };
+#if defined(P2_HAS_D3D12_GPU)
+    if (d3d12) {
+        shaders = {
+            std::as_bytes(std::span{kGeVertDxil}), std::as_bytes(std::span{kGeFragDxil}),
+            std::as_bytes(std::span{kPostVertDxil}), std::as_bytes(std::span{kPostFragDxil}),
+            std::as_bytes(std::span{kUiVertDxil}), std::as_bytes(std::span{kUiFragDxil}),
+        };
+    }
+#endif
+    const auto make_shader = [&](std::span<const std::byte> code, SDL_GPUShaderStage stage,
                                  Uint32 samplers, Uint32 ubos) {
         SDL_GPUShaderCreateInfo sci{};
-        sci.code = code;
-        sci.code_size = bytes;
+        sci.code = reinterpret_cast<const Uint8 *>(code.data());
+        sci.code_size = code.size();
         sci.entrypoint = "main";
-        sci.format = SDL_GPU_SHADERFORMAT_SPIRV;
+        sci.format = shader_format;
         sci.stage = stage;
         sci.num_samplers = samplers;
         sci.num_uniform_buffers = ubos;
         return SDL_CreateGPUShader(dev, &sci);
     };
 
-    impl_->ge_vs = make_shader(reinterpret_cast<const unsigned char *>(kGeVertSpv), sizeof(kGeVertSpv), SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
-    impl_->ge_ps = make_shader(reinterpret_cast<const unsigned char *>(kGeFragSpv), sizeof(kGeFragSpv), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
-    impl_->post_vs = make_shader(reinterpret_cast<const unsigned char *>(kPostVertSpv), sizeof(kPostVertSpv), SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
-    impl_->post_ps = make_shader(reinterpret_cast<const unsigned char *>(kPostFragSpv), sizeof(kPostFragSpv), SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1);
-    impl_->ui_vs = make_shader(reinterpret_cast<const unsigned char *>(kUiVertSpv), sizeof(kUiVertSpv), SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
-    impl_->ui_ps = make_shader(reinterpret_cast<const unsigned char *>(kUiFragSpv), sizeof(kUiFragSpv), SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+    impl_->ge_vs = make_shader(shaders[0], SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+    impl_->ge_ps = make_shader(shaders[1], SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+    impl_->post_vs = make_shader(shaders[2], SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+    impl_->post_ps = make_shader(shaders[3], SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1);
+    impl_->ui_vs = make_shader(shaders[4], SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+    impl_->ui_ps = make_shader(shaders[5], SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
 
     if (!impl_->ge_vs || !impl_->ge_ps || !impl_->post_vs || !impl_->post_ps || !impl_->ui_vs || !impl_->ui_ps) {
-        std::cerr << "[vulkan] Failed to create SPIR-V shaders\n";
+        std::cerr << "[" << driver_name << "] Shader creation failed: " << SDL_GetError() << '\n';
         shutdown();
         return false;
     }
 
     // Post-process pipeline (RGBA8 offscreen target so capture_backbuffer_rgba & swapchain blit always work cleanly).
     {
-        SDL_GPUVertexBufferDescription vbd{0, sizeof(VkPostVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+        SDL_GPUVertexBufferDescription vbd{0, sizeof(SdlPostVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
         SDL_GPUVertexAttribute attrs[2] = {
-            {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VkPostVertex, x))},
-            {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VkPostVertex, u))},
+            {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(SdlPostVertex, x))},
+            {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(SdlPostVertex, u))},
         };
         SDL_GPUColorTargetDescription ct{};
         ct.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -763,11 +792,11 @@ bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_ti
 
     // Overlay pipeline (alpha blended over RGBA8 offscreen target).
     {
-        SDL_GPUVertexBufferDescription vbd{0, sizeof(VkUiVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+        SDL_GPUVertexBufferDescription vbd{0, sizeof(SdlUiVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
         SDL_GPUVertexAttribute attrs[3] = {
-            {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VkUiVertex, x))},
-            {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(VkUiVertex, u))},
-            {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, static_cast<Uint32>(offsetof(VkUiVertex, col))},
+            {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(SdlUiVertex, x))},
+            {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(SdlUiVertex, u))},
+            {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, static_cast<Uint32>(offsetof(SdlUiVertex, col))},
         };
         SDL_GPUColorTargetDescription ct{};
         ct.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -814,7 +843,7 @@ bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_ti
         const int gx = (ch % 16) * 8;
         const int gy = (ch / 16) * 8;
         for (int row = 0; row < 8; ++row) {
-            const std::uint8_t bits = kVkFont8x8[static_cast<std::size_t>(ch)][static_cast<std::size_t>(row)];
+            const std::uint8_t bits = kFont8x8[static_cast<std::size_t>(ch)][static_cast<std::size_t>(row)];
             for (int col = 0; col < 8; ++col) {
                 const std::uint8_t c = ((bits >> (7 - col)) & 1u) ? 255u : 0u;
                 atlas[static_cast<std::size_t>(gy + row) * 128u + static_cast<std::size_t>(gx + col)] =
@@ -827,30 +856,43 @@ bool VulkanGpuBackend::initialize(SDL_Window *window, const std::string &game_ti
     std::vector<std::uint32_t> black_edram(kNativeW * kNativeH, 0xFF000000u);
     impl_->edram_tex = impl_->upload_rgba_texture(black_edram.data(), static_cast<int>(kNativeW), static_cast<int>(kNativeH));
 
-    SDL_GPUBufferCreateInfo pbi{SDL_GPU_BUFFERUSAGE_VERTEX, sizeof(VkPostVertex) * 6u, 0};
+    SDL_GPUBufferCreateInfo pbi{SDL_GPU_BUFFERUSAGE_VERTEX, sizeof(SdlPostVertex) * 6u, 0};
     impl_->post_vb = SDL_CreateGPUBuffer(dev, &pbi);
-    SDL_GPUTransferBufferCreateInfo pti{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, sizeof(VkPostVertex) * 6u, 0};
+    SDL_GPUTransferBufferCreateInfo pti{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, sizeof(SdlPostVertex) * 6u, 0};
     impl_->post_xfer = SDL_CreateGPUTransferBuffer(dev, &pti);
+    if (!impl_->post_pipeline || !impl_->ui_pipeline || !impl_->post_vb || !impl_->post_xfer ||
+        !impl_->samp_nearest_wrap || !impl_->samp_nearest_clamp || !impl_->samp_linear_wrap ||
+        !impl_->samp_linear_clamp || !impl_->white_tex || !impl_->font_tex || !impl_->edram_tex) {
+        std::cerr << "[" << driver_name << "] Renderer resource creation failed: " << SDL_GetError() << '\n';
+        shutdown();
+        return false;
+    }
 
     impl_->supports_mailbox = SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_MAILBOX);
     impl_->supports_immediate = SDL_WindowSupportsGPUPresentMode(dev, window, SDL_GPU_PRESENTMODE_IMMEDIATE);
     impl_->cur_present_mode = impl_->pick_present_mode(true, settings_.vsync);
     SDL_SetGPUSwapchainParameters(dev, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, impl_->cur_present_mode);
 
-    tex_pack_.initialize(game_title);
+    tex_pack_.initialize(game_title, settings.mods_dir);
     tex_pack_.set_enabled(settings_.hd_textures);
+    std::cout << "[sdl-gpu] Driver: " << SDL_GetGPUDeviceDriver(dev) << '\n';
     return true;
 #endif
 }
 
-void VulkanGpuBackend::shutdown() {
+void SdlGpuBackend::shutdown() {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     if (impl_ == nullptr || impl_->dev == nullptr) return;
     tex_pack_.shutdown();
+    if (impl_->frame_cmd != nullptr) {
+        SDL_SubmitGPUCommandBuffer(impl_->frame_cmd);
+        impl_->frame_cmd = nullptr;
+    }
     SDL_WaitForGPUIdle(impl_->dev);
     impl_->queued_draws.clear();
     impl_->queued_verts.clear();
     impl_->ui_verts.clear();
+    impl_->xbrz_scratch.clear();
     impl_->destroy_textures();
     for (auto &[addr, rt] : impl_->targets) {
         (void)addr;
@@ -893,10 +935,28 @@ void VulkanGpuBackend::shutdown() {
     }
     SDL_DestroyGPUDevice(impl_->dev);
     impl_->dev = nullptr;
+    impl_->active_scene_tex = nullptr;
+    impl_->active_scene_w = static_cast<int>(kNativeW);
+    impl_->active_scene_h = static_cast<int>(kNativeH);
+    impl_->prev_scene_w = 0;
+    impl_->prev_scene_h = 0;
+    impl_->present_offscreen_w = 0;
+    impl_->present_offscreen_h = 0;
+    impl_->have_prev_scene = false;
+    impl_->frame_swap_tex = nullptr;
+    impl_->draw_serial = 0u;
+    impl_->ge_vb_bytes = 0u;
+    impl_->ui_vb_bytes = 0u;
+    impl_->ge_xfer_bytes = 0u;
+    impl_->tex_xfer_bytes = 0u;
+    impl_->ui_xfer_bytes = 0u;
+    impl_->supports_mailbox = false;
+    impl_->supports_immediate = false;
+    impl_->cur_present_mode = SDL_GPU_PRESENTMODE_VSYNC;
 #endif
 }
 
-void VulkanGpuBackend::update_settings(const HwGpuSettings &settings) {
+void SdlGpuBackend::update_settings(const HwGpuSettings &settings) {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     const bool tex_dirty = (settings_.xbrz_scale != settings.xbrz_scale) ||
                            (settings_.hd_textures != settings.hd_textures) ||
@@ -923,7 +983,7 @@ void VulkanGpuBackend::update_settings(const HwGpuSettings &settings) {
 #endif
 }
 
-void VulkanGpuBackend::on_window_resized() {
+void SdlGpuBackend::on_window_resized() {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     if (!active() || impl_->window == nullptr) return;
     int w = 1, h = 1;
@@ -933,12 +993,12 @@ void VulkanGpuBackend::on_window_resized() {
 #endif
 }
 
-void VulkanGpuBackend::apply_transfer(const psprecomp::GuestMemory &memory, const BlockTransfer &transfer) {
+void SdlGpuBackend::apply_transfer(const psprecomp::GuestMemory &memory, const BlockTransfer &transfer) {
     (void)memory;
     (void)transfer;
 }
 
-void VulkanGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const DrawCall &call) {
+void SdlGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const DrawCall &call) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)memory;
     (void)call;
@@ -956,8 +1016,8 @@ void VulkanGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const Dr
         ? std::array<float, 16>{}
         : mul_mat4(call.projection, mul_mat4(call.view, call.world));
 
-    const auto xform_vert = [&](const Vertex &src) -> VkGeVertex {
-        VkGeVertex v{};
+    const auto xform_vert = [&](const Vertex &src) -> SdlGeVertex {
+        SdlGeVertex v{};
         if (call.through) {
             v.x = (src.position[0] / 480.0f) * 2.0f - 1.0f;
             v.y = 1.0f - (src.position[1] / 272.0f) * 2.0f;
@@ -1004,7 +1064,7 @@ void VulkanGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const Dr
         break;
     case PrimitiveType::TriangleFan:
         if (count >= 3u) {
-            const VkGeVertex v0 = xform_vert(get_src_vtx(0u));
+            const SdlGeVertex v0 = xform_vert(get_src_vtx(0u));
             for (std::size_t i = 1u; i + 1u < count; ++i) {
                 impl_->queued_verts.push_back(v0);
                 impl_->queued_verts.push_back(xform_vert(get_src_vtx(i)));
@@ -1014,12 +1074,12 @@ void VulkanGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const Dr
         break;
     case PrimitiveType::Sprites:
         for (std::size_t i = 0; i + 1u < count; i += 2u) {
-            const VkGeVertex a = xform_vert(get_src_vtx(i));
-            const VkGeVertex b = xform_vert(get_src_vtx(i + 1u));
-            VkGeVertex tl{a.x, a.y, b.z, b.w, a.u, a.v, b.col};
-            VkGeVertex tr{b.x, a.y, b.z, b.w, b.u, a.v, b.col};
-            VkGeVertex bl{a.x, b.y, b.z, b.w, a.u, b.v, b.col};
-            VkGeVertex br{b.x, b.y, b.z, b.w, b.u, b.v, b.col};
+            const SdlGeVertex a = xform_vert(get_src_vtx(i));
+            const SdlGeVertex b = xform_vert(get_src_vtx(i + 1u));
+            SdlGeVertex tl{a.x, a.y, b.z, b.w, a.u, a.v, b.col};
+            SdlGeVertex tr{b.x, a.y, b.z, b.w, b.u, a.v, b.col};
+            SdlGeVertex bl{a.x, b.y, b.z, b.w, a.u, b.v, b.col};
+            SdlGeVertex br{b.x, b.y, b.z, b.w, b.u, b.v, b.col};
             impl_->queued_verts.push_back(tl); impl_->queued_verts.push_back(tr); impl_->queued_verts.push_back(bl);
             impl_->queued_verts.push_back(tr); impl_->queued_verts.push_back(br); impl_->queued_verts.push_back(bl);
         }
@@ -1100,15 +1160,13 @@ void VulkanGpuBackend::apply_draw(const psprecomp::GuestMemory &memory, const Dr
 #endif
 }
 
-void VulkanGpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr,
+void SdlGpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory, std::uint32_t fb_addr,
     std::uint32_t stride, std::uint32_t format, const std::uint32_t *fallback_rgba) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)memory; (void)fb_addr; (void)stride; (void)format; (void)fallback_rgba;
 #else
     (void)memory; (void)stride; (void)format;
     if (!active()) return;
-
-    impl_->flush_queued_ge_draws();
 
     if (impl_->active_scene_tex != nullptr && impl_->active_scene_w > 0 && impl_->active_scene_h > 0) {
         if (impl_->prev_scene_tex == nullptr || impl_->prev_scene_w != impl_->active_scene_w ||
@@ -1142,6 +1200,8 @@ void VulkanGpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory,
         }
     }
 
+    // Snapshot the previous image before queued draws can reuse its render target.
+    impl_->flush_queued_ge_draws();
     const std::uint32_t norm = fb_addr & 0x1FFFFFFFu;
     auto it = impl_->targets.find(norm);
     if (it != impl_->targets.end() && it->second.drawn_this_frame && it->second.color != nullptr) {
@@ -1162,7 +1222,7 @@ void VulkanGpuBackend::begin_display_frame(const psprecomp::GuestMemory &memory,
 #endif
 }
 
-void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
+void SdlGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)interp_t; (void)frame_gen_mode;
 #else
@@ -1226,7 +1286,7 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
     const float x1 = ((dst_x + dst_w) / static_cast<float>(out_w_)) * 2.0f - 1.0f;
     const float y0 = 1.0f - (dst_y / static_cast<float>(out_h_)) * 2.0f;
     const float y1 = 1.0f - ((dst_y + dst_h) / static_cast<float>(out_h_)) * 2.0f;
-    const VkPostVertex quad[6] = {
+    const SdlPostVertex quad[6] = {
         {x0, y0, u0, v0}, {x1, y0, u1, v0}, {x0, y1, u0, v1},
         {x1, y0, u1, v0}, {x1, y1, u1, v1}, {x0, y1, u0, v1},
     };
@@ -1259,7 +1319,7 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
         SDL_GPUBufferBinding vbb{impl_->post_vb, 0};
         SDL_BindGPUVertexBuffers(rp, 0u, &vbb, 1u);
 
-        VkPostConstants pc{};
+        SdlPostConstants pc{};
         pc.src_info[0] = 1.0f / static_cast<float>(std::max(1, impl_->active_scene_w));
         pc.src_info[1] = 1.0f / static_cast<float>(std::max(1, impl_->active_scene_h));
         pc.src_info[2] = static_cast<float>(impl_->active_scene_w);
@@ -1289,7 +1349,7 @@ void VulkanGpuBackend::render_scene_pass(float interp_t, int frame_gen_mode) {
 #endif
 }
 
-void VulkanGpuBackend::begin_overlay(float ui_scale, float logical_w, float logical_h) {
+void SdlGpuBackend::begin_overlay(float ui_scale, float logical_w, float logical_h) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)ui_scale; (void)logical_w; (void)logical_h;
 #else
@@ -1301,7 +1361,7 @@ void VulkanGpuBackend::begin_overlay(float ui_scale, float logical_w, float logi
 #endif
 }
 
-void VulkanGpuBackend::fill_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+void SdlGpuBackend::fill_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; (void)a;
 #else
@@ -1321,7 +1381,7 @@ void VulkanGpuBackend::fill_rect(float x, float y, float w, float h, std::uint8_
 #endif
 }
 
-void VulkanGpuBackend::stroke_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+void SdlGpuBackend::stroke_rect(float x, float y, float w, float h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
     constexpr float t = 1.0f;
     fill_rect(x, y, w, t, r, g, b, a);
     fill_rect(x, y + h - t, w, t, r, g, b, a);
@@ -1329,7 +1389,7 @@ void VulkanGpuBackend::stroke_rect(float x, float y, float w, float h, std::uint
     fill_rect(x + w - t, y, t, h, r, g, b, a);
 }
 
-void VulkanGpuBackend::draw_text(float x, float y, const char *text, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+void SdlGpuBackend::draw_text(float x, float y, const char *text, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)x; (void)y; (void)text; (void)r; (void)g; (void)b; (void)a;
 #else
@@ -1363,11 +1423,11 @@ void VulkanGpuBackend::draw_text(float x, float y, const char *text, std::uint8_
 #endif
 }
 
-void VulkanGpuBackend::flush_overlay() {
+void SdlGpuBackend::flush_overlay() {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     if (!active() || impl_->frame_cmd == nullptr || impl_->present_offscreen == nullptr) return;
     if (!impl_->ui_verts.empty()) {
-        const std::uint32_t bytes = static_cast<std::uint32_t>(impl_->ui_verts.size() * sizeof(VkUiVertex));
+        const std::uint32_t bytes = static_cast<std::uint32_t>(impl_->ui_verts.size() * sizeof(SdlUiVertex));
         if (impl_->ui_vb == nullptr || impl_->ui_vb_bytes < bytes) {
             if (impl_->ui_vb != nullptr) SDL_ReleaseGPUBuffer(impl_->dev, impl_->ui_vb);
             SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, std::max(bytes, 512u * 1024u), 0};
@@ -1413,7 +1473,7 @@ void VulkanGpuBackend::flush_overlay() {
 #endif
 }
 
-bool VulkanGpuBackend::uses_blocking_vsync() const noexcept {
+bool SdlGpuBackend::uses_blocking_vsync() const noexcept {
 #if defined(P2_HAS_SDL3) && defined(P2_HAS_VULKAN_GPU)
     return active() && (impl_->cur_present_mode == SDL_GPU_PRESENTMODE_VSYNC);
 #else
@@ -1421,11 +1481,12 @@ bool VulkanGpuBackend::uses_blocking_vsync() const noexcept {
 #endif
 }
 
-void VulkanGpuBackend::present(bool allow_vsync) {
+bool SdlGpuBackend::present(bool allow_vsync) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)allow_vsync;
+    return false;
 #else
-    if (!active() || impl_->frame_cmd == nullptr) return;
+    if (!active() || impl_->frame_cmd == nullptr) return false;
     const SDL_GPUPresentMode mode = impl_->pick_present_mode(allow_vsync, settings_.vsync);
     if (mode != impl_->cur_present_mode && impl_->window != nullptr) {
         impl_->cur_present_mode = mode;
@@ -1446,12 +1507,13 @@ void VulkanGpuBackend::present(bool allow_vsync) {
         bi.filter = (settings_.texture_filter == 0) ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
         SDL_BlitGPUTexture(impl_->frame_cmd, &bi);
     }
-    SDL_SubmitGPUCommandBuffer(impl_->frame_cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(impl_->frame_cmd);
     impl_->frame_cmd = nullptr;
+    return submitted && swap_tex != nullptr && impl_->present_offscreen != nullptr;
 #endif
 }
 
-bool VulkanGpuBackend::capture_backbuffer_rgba(std::vector<std::uint32_t> &out_rgba, int &out_w, int &out_h) {
+bool SdlGpuBackend::capture_backbuffer_rgba(std::vector<std::uint32_t> &out_rgba, int &out_w, int &out_h) {
 #if !defined(P2_HAS_SDL3) || !defined(P2_HAS_VULKAN_GPU)
     (void)out_rgba; (void)out_w; (void)out_h;
     return false;

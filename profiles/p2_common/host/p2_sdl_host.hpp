@@ -1,16 +1,18 @@
 #pragma once
 
 #include "p2_d3d11_gpu.hpp"
+#include "p2_display_schedule.hpp"
 #include "p2_input.hpp"
 #include "p2_postprocess.hpp"
 #include "p2_soft_gpu.hpp"
-#include "p2_vulkan_gpu.hpp"
+#include "p2_sdl_gpu.hpp"
 
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -26,7 +28,8 @@ class SdlHost {
 public:
     ~SdlHost();
 
-    bool initialize(const std::string &title, double target_hz, psprecomp::GuestMemory &memory, bool headless);
+    bool initialize(const std::string &title, double target_hz, psprecomp::GuestMemory &memory, bool headless,
+        const std::filesystem::path &game_dir);
     void shutdown();
 
     [[nodiscard]] bool active() const noexcept { return window_ != nullptr; }
@@ -53,15 +56,24 @@ private:
         std::uint64_t end_frame{};
         std::uint32_t buttons{};
     };
+    struct AutoHostKey {
+        std::uint64_t frame{};
+        std::uint32_t key{};
+    };
 
     void pump_events(bool force = false);
     void apply_auto_input(PadSnapshot &snap) const;
-    void pace_subframe(std::chrono::steady_clock::time_point deadline, bool limit_fps);
-    void render_and_present_pixels(const std::uint32_t *src_rgba);
-    void render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync = true);
+    void record_display_frame(bool submitted);
+    bool render_and_present_pixels(const std::uint32_t *src_rgba);
+    bool render_and_present_hw(float interp_t, int frame_gen_mode, bool allow_vsync = true);
+    void emit_display_frame(float interpolation, bool allow_vsync);
+    std::optional<DisplaySchedule::Time> service_display_tick();
+    void recreate_window_for_backend();
+    void apply_window_icon() const;
     void update_title();
     void maybe_dump_frame(std::size_t non_black_pixels);
     void maybe_dump_hw_frame();
+    [[nodiscard]] std::string frame_dump_path() const;
     void install_gpu_sinks();
     [[nodiscard]] ControllerFamily resolved_prompt_family() const;
     [[nodiscard]] int resolved_gpu_prompt_style() const;
@@ -82,7 +94,7 @@ private:
         std::string discord_app_id;
 
         // Visual, audio, prompts & input enhancements:
-        int gpu_backend{1};    // 0:Software (CPU), 1:Direct3D 11 (Hardware), 2:Vulkan (Hardware)
+        int gpu_backend{1};    // 0:Software, 1:Direct3D 11, 2:Vulkan, 3:Direct3D 12
         int internal_scale{3}; // 1..4
         bool hd_textures{true};
         int xbrz_scale{0};     // 0:Off, 2:2xBRZ, 3:3xBRZ, 4:4xBRZ, 5:MMPX 2x, 6:Eagle 2x
@@ -107,8 +119,12 @@ private:
     [[nodiscard]] std::string config_file_path() const;
 
     std::string base_title_{"Persona 2 (PSP)"};
+    std::filesystem::path mods_dir_;
     std::string dump_frame_path_;
+    std::vector<std::uint64_t> dump_frames_;
     std::vector<AutoInputEvent> auto_inputs_;
+    std::vector<AutoHostKey> auto_host_keys_;
+    std::size_t next_auto_host_key_{};
     DisplaySettings settings_{};
     double target_hz_{30.0};
     bool lock_30hz_{true};
@@ -116,8 +132,13 @@ private:
     bool fullscreen_{false};
     bool log_display_{false};
     bool skip_auto_save_{false};
+    bool script_only_input_{false};
     bool settings_open_{false};
     bool eat_game_input_{false};
+    bool pending_gfx_apply_{false};
+    bool pending_gfx_resize_{false};
+    bool backend_initialized_{false};
+    bool have_latched_scene_{false};
     int menu_tab_{0}; // 0: Video & Shaders, 1: Speed, Audio & Prompts, 2: Controls
     int menu_cursor_{0};
     int controls_scroll_{0};
@@ -148,18 +169,21 @@ private:
 
     SoftwareGpu gpu_;
     gpu::D3D11GpuBackend d3d11_gpu_;
-    gpu::VulkanGpuBackend vulkan_gpu_;
+    gpu::SdlGpuBackend sdl_gpu_;
     int active_backend_{0}; // 0:Software, 1:D3D11, 2:Vulkan
 
     InputManager input_;
     PadSnapshot last_pad_{};
     std::vector<std::uint32_t> frame_rgba_;
+    std::vector<std::uint32_t> latched_frame_rgba_;
     std::vector<std::uint32_t> prev_frame_rgba_;
     std::vector<std::uint32_t> interp_rgba_;
     std::vector<std::uint32_t> fsr_rgba_;
     bool have_prev_frame_{false};
     FrameInterpolator interpolator_;
     Fsr1Upscaler fsr_;
+    DisplaySchedule display_schedule_;
+    std::uint64_t last_hw_dump_frame_{};
 
     struct AudioRing {
         static constexpr std::size_t kCapacityFrames = 44100u;
@@ -176,9 +200,9 @@ private:
     };
     static constexpr std::size_t kAudioChannels = 8u;
 
-    std::chrono::steady_clock::time_point last_present_{};
     std::chrono::steady_clock::time_point fps_window_start_{};
     std::uint32_t fps_frames_{};
+    std::uint32_t fps_submitted_{};
     double measured_fps_{};
 
     std::mutex audio_mutex_;

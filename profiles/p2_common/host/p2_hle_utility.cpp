@@ -3,6 +3,8 @@
 #include "p2_iso.hpp"
 
 #include "psprecomp/common.hpp"
+#include "save_data/savedata_crypto.hpp"
+#include "save_data/savedata_store.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -32,6 +34,7 @@ constexpr std::uint32_t kFocus = 0x5C8u;
 constexpr std::uint32_t kMsFree = 0x5D0u;
 constexpr std::uint32_t kMsData = 0x5D4u;
 constexpr std::uint32_t kUtilityData = 0x5D8u;
+constexpr std::uint32_t kKey = 0x5DCu;
 } // namespace param
 
 enum SavedataMode : std::uint32_t {
@@ -51,6 +54,7 @@ enum SavedataMode : std::uint32_t {
 namespace save_result {
 constexpr std::uint32_t kOk = 0u;
 constexpr std::uint32_t kLoadNoData = 0x80110307u;
+constexpr std::uint32_t kLoadBroken = 0x80110306u;
 constexpr std::uint32_t kLoadParam = 0x80110308u;
 constexpr std::uint32_t kDeleteNoData = 0x80110347u;
 constexpr std::uint32_t kSaveAccessError = 0x80110385u;
@@ -106,6 +110,24 @@ std::filesystem::path save_folder(const std::string &game_name, const std::strin
     return util_state().memory_stick / "PSP" / "SAVEDATA" / (game_name + save_name);
 }
 
+namespace psp_save = mhp3rd::savedata;
+
+psp_save::SaveFiles psp_save_files(const psprecomp::GuestMemory &memory, std::uint32_t params,
+    const std::string &game_name, const std::string &save_name, const std::string &file_name) {
+    psp_save::SaveFiles files{game_name, save_name, file_name, std::nullopt};
+    psp_save::Block key{};
+    if (memory.load32(params) >= param::kKey + key.size()) {
+        for (std::uint32_t i = 0; i < key.size(); ++i) key[i] = memory.load8(params + param::kKey + i);
+        if (!psp_save::is_zero(key)) files.key = key;
+    }
+    return files;
+}
+
+bool valid_save_component(const std::string &value, bool allow_empty = false) {
+    return (allow_empty || !value.empty()) && value != "." && value != ".." &&
+        value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == std::string::npos;
+}
+
 std::vector<std::uint8_t> read_guest(const psprecomp::GuestMemory &memory, std::uint32_t address, std::uint32_t size) {
     std::vector<std::uint8_t> bytes(size);
     for (std::uint32_t i = 0; i < size; ++i) bytes[i] = memory.load8(address + i);
@@ -134,27 +156,43 @@ std::uint32_t do_load(psprecomp::GuestMemory &memory, std::uint32_t params, cons
     const std::string file_name = read_cstring(memory, params + param::kFileName, 13u);
     const std::uint32_t buffer = memory.load32(params + param::kDataBuf);
     const std::uint32_t capacity = memory.load32(params + param::kDataBufSize);
-    if (game_name.empty() || file_name.empty() || buffer == 0u) return save_result::kLoadParam;
+    if (!valid_save_component(game_name) || !valid_save_component(save_name, true) ||
+        !valid_save_component(file_name) || buffer == 0u) return save_result::kLoadParam;
 
     const std::filesystem::path folder = save_folder(game_name, save_name);
     const std::filesystem::path data_path = folder / file_name;
     std::vector<std::uint8_t> bytes;
-    if (!read_host_file(data_path, bytes)) return save_result::kLoadNoData;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(folder / "PARAM.SFO", ec)) {
+        auto psp = psp_save::load_save(util_state().memory_stick,
+            psp_save_files(memory, params, game_name, save_name, file_name));
+        if (psp.status == psp_save::LoadStatus::NoData) return save_result::kLoadNoData;
+        if (psp.status == psp_save::LoadStatus::Broken) {
+            std::cerr << "[savedata] PSP save could not be loaded: " << psp.reason << '\n';
+            return save_result::kLoadBroken;
+        }
+        bytes = std::move(psp.contents.data);
+        write_cstring(memory, params + param::kTitle, psp.contents.title, 128u);
+        write_cstring(memory, params + param::kSavedataTitle, psp.contents.savedata_title, 128u);
+        write_cstring(memory, params + param::kDetail, psp.contents.detail, 1024u);
+    } else {
+        if (!read_host_file(data_path, bytes)) return save_result::kLoadNoData;
+        std::ifstream meta(folder / ".p2_meta.txt");
+        if (meta) {
+            std::string title, savedata_title, detail;
+            std::getline(meta, title);
+            std::getline(meta, savedata_title);
+            std::getline(meta, detail);
+            write_cstring(memory, params + param::kTitle, title, 128u);
+            write_cstring(memory, params + param::kSavedataTitle, savedata_title, 128u);
+            write_cstring(memory, params + param::kDetail, detail, 1024u);
+        }
+    }
 
     const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(bytes.size(), capacity));
     memory.copy_in(buffer, std::span<const std::uint8_t>(bytes.data(), count));
     memory.store32(params + param::kDataSize, count);
 
-    std::ifstream meta(folder / ".p2_meta.txt");
-    if (meta) {
-        std::string title, savedata_title, detail;
-        std::getline(meta, title);
-        std::getline(meta, savedata_title);
-        std::getline(meta, detail);
-        write_cstring(memory, params + param::kTitle, title, 128u);
-        write_cstring(memory, params + param::kSavedataTitle, savedata_title, 128u);
-        write_cstring(memory, params + param::kDetail, detail, 1024u);
-    }
     std::cerr << "[savedata] loaded " << count << " bytes from " << path_to_utf8(data_path) << "\n";
     return save_result::kOk;
 }
@@ -164,10 +202,25 @@ std::uint32_t do_save(psprecomp::GuestMemory &memory, std::uint32_t params, cons
     const std::string file_name = read_cstring(memory, params + param::kFileName, 13u);
     const std::uint32_t buffer = memory.load32(params + param::kDataBuf);
     const std::uint32_t size = memory.load32(params + param::kDataSize);
-    if (game_name.empty() || file_name.empty() || buffer == 0u) return save_result::kSaveParam;
+    if (!valid_save_component(game_name) || !valid_save_component(save_name, true) ||
+        !valid_save_component(file_name) || buffer == 0u) return save_result::kSaveParam;
 
     const std::filesystem::path folder = save_folder(game_name, save_name);
     std::error_code ec;
+    if (std::filesystem::is_regular_file(folder / "PARAM.SFO", ec)) {
+        psp_save::SaveContents contents;
+        contents.data = read_guest(memory, buffer, size);
+        contents.title = read_cstring(memory, params + param::kTitle, 128u);
+        contents.savedata_title = read_cstring(memory, params + param::kSavedataTitle, 128u);
+        contents.detail = read_cstring(memory, params + param::kDetail, 1024u);
+        const auto files = psp_save_files(memory, params, game_name, save_name, file_name);
+        std::string error;
+        if (!psp_save::write_save(util_state().memory_stick, files, contents, error)) {
+            std::cerr << "[savedata] PSP save could not be written: " << error << '\n';
+            return save_result::kSaveAccessError;
+        }
+        return save_result::kOk;
+    }
     std::filesystem::create_directories(folder, ec);
     const std::filesystem::path data_path = folder / file_name;
     const std::vector<std::uint8_t> bytes = read_guest(memory, buffer, size);
