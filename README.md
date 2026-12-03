@@ -12,6 +12,12 @@ A native Windows PC port of the **Persona 2 Duology** — **Persona 2: Innocent 
 
 ---
 
+## Build and play on Windows
+
+Download the Windows recompiler from [GitHub Releases](https://github.com/Saumayd/Persona2-PSP-Recomp/releases) and extract it. Open **Persona2Recompiler.exe**, choose your PSP ISO and any save folder, then select the patches you want. The launcher downloads the build tools and applies the selected patches on your PC.
+
+[Setup instructions and supported discs](profiles/p2_common/WINDOWS_SETUP.md) · [Upgrade the first Innocent Sin ZIP](profiles/p2_common/UPGRADE_FIRST_WINDOWS_BUILD.md)
+
 ## Key Features (Windows Port)
 
 ### Playability & Optimization

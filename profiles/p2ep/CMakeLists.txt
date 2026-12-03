@@ -1,7 +1,8 @@
 set(P2EP_PROFILE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(P2_COMMON_DIR "${PROJECT_SOURCE_DIR}/profiles/p2_common")
 
-file(GLOB P2EP_GENERATED CONFIGURE_DEPENDS "${P2EP_PROFILE_DIR}/generated/*.cpp")
+set(P2EP_GENERATED_DIR "${P2EP_PROFILE_DIR}/generated" CACHE PATH "Eternal Punishment generated code directory")
+file(GLOB P2EP_GENERATED CONFIGURE_DEPENDS "${P2EP_GENERATED_DIR}/*.cpp")
 if(P2EP_GENERATED)
     list(LENGTH P2EP_GENERATED P2EP_GENERATED_COUNT)
     message(STATUS "p2ep: ${P2EP_GENERATED_COUNT} generated AOT units")
@@ -20,7 +21,7 @@ endif()
 add_library(p2ep_generated OBJECT ${P2EP_GENERATED})
 target_include_directories(p2ep_generated PRIVATE
     "${PROJECT_SOURCE_DIR}/include"
-    "${P2EP_PROFILE_DIR}/generated")
+    "${P2EP_GENERATED_DIR}")
 set_target_properties(p2ep_generated PROPERTIES JOB_POOL_COMPILE psprecomp_generated)
 
 option(P2EP_RENDERER "Enable SDL3 + Vulkan renderer checks" ON)
