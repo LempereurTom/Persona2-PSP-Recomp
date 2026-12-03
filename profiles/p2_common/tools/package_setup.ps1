@@ -35,6 +35,12 @@ try {
     $verification = Start-Process -FilePath $launcher -ArgumentList "--check" -PassThru -Wait -WindowStyle Hidden
     if ($verification.ExitCode -ne 0) { throw "The setup package failed its content check." }
 
+    # ZIP entries store local time without a time zone. Date every file two days back so that
+    # users in time zones behind the packager never extract sources dated in the future, which
+    # makes Ninja re-run CMake until it fails with "build.ninja still dirty after 100 tries".
+    $stamp = (Get-Date).AddDays(-2)
+    Get-ChildItem -LiteralPath $stage -Recurse -Force | ForEach-Object { $_.LastWriteTime = $stamp }
+
     $pending = "$archive.partial"
     try {
         [IO.Compression.ZipFile]::CreateFromDirectory($stage, $pending)
