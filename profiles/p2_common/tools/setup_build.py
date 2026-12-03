@@ -44,6 +44,16 @@ def run(args, cwd=None, env=None, timeout=None) -> None:
                    check=True, timeout=timeout)
 
 
+def validate_executable(path: Path, allowed_names: set[str], label: str) -> Path:
+    candidate = path.resolve(strict=True)
+    if not candidate.is_file():
+        raise ValueError(f"{label} must be a file path.")
+    if candidate.name.lower() not in {name.lower() for name in allowed_names}:
+        allowed = ", ".join(sorted(allowed_names))
+        raise ValueError(f"{label} must point to one of: {allowed}.")
+    return candidate
+
+
 def edition(disc: str, options: set[str]) -> tuple[str, set[str]]:
     profile = next((key for key, ids in prep.EXPECTED_DISC_IDS.items()
                     if disc in {item.replace("-", "") for item in ids}), None)
@@ -303,6 +313,14 @@ def main() -> int:
     args.dump = args.dump.resolve(strict=True)
     args.work = args.work.resolve()
     args.saves = args.saves.resolve(strict=True) if args.saves else None
+    args.cmake = validate_executable(args.cmake, {"cmake", "cmake.exe"}, "--cmake")
+    args.ninja = validate_executable(args.ninja, {"ninja", "ninja.exe"}, "--ninja")
+    args.pspdecrypt = validate_executable(args.pspdecrypt, {"pspdecrypt", "pspdecrypt.exe"}, "--pspdecrypt")
+    args.dxc = validate_executable(args.dxc, {"dxc", "dxc.exe"}, "--dxc")
+    if args.xdelta:
+        args.xdelta = validate_executable(args.xdelta, {"xdelta3", "xdelta3.exe"}, "--xdelta")
+    validate_executable(args.ucrt / "bin/gcc.exe", {"gcc.exe"}, "UCRT C compiler")
+    validate_executable(args.ucrt / "bin/g++.exe", {"g++.exe"}, "UCRT C++ compiler")
     try:
         progress(18, "Checking the selected disc")
         disc = prep.iso_disc_id(args.dump)
