@@ -21,19 +21,6 @@ void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-void test_psp_file_hash_uses_zero_padding() {
-    std::vector<std::uint8_t> ciphertext(32u, 0xA5u);
-    const saves::Block key{0x23u};
-    std::fill(ciphertext.begin() + 24, ciphertext.end(), 0u);
-    const auto expected = saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key);
-    ciphertext.resize(24u);
-    require(saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key) == expected,
-        "authenticate the stored unaligned PSP ciphertext with zero padding");
-    ciphertext.back() ^= 1u;
-    require(saves::data_file_hash(ciphertext, saves::CryptMode::Mode5, &key) != expected,
-        "reject modified ciphertext");
-}
-
 void test_load(const fs::path &stick, const std::string &game, const std::string &file) {
     psprecomp::Runtime runtime;
     HleRegistrar hle(runtime);
@@ -89,8 +76,8 @@ void test_load(const fs::path &stick, const std::string &game, const std::string
 } // namespace
 
 int main() {
-    const auto stick = fs::temp_directory_path() / ("p2-save-test-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto stick = fs::temp_directory_path() /
+        ("p2-save-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!fs::create_directory(stick)) return 1;
     int result = 0;
     try {

@@ -15,7 +15,7 @@ For the first Windows bundle, see [the upgrade guide](UPGRADE_FIRST_WINDOWS_BUIL
 
 ## Import PSP saves
 
-In the Windows setup launcher, choose the save folder before building. In the v1.1 launcher, close the game, select its profile and click **Import PSP Saves**. Select a slot folder, the PSP memory stick, or a backup of its `PSP/SAVEDATA` directory. If you prefer PowerShell, run the matching script from the repository root:
+With the game closed, select its profile in the v1.1 launcher and click **Import PSP Saves**. Select a slot folder, the PSP memory stick, or a backup of its `PSP/SAVEDATA` directory. If you prefer PowerShell, run the matching script from the repository root:
 
 ```powershell
 .\profiles\p2is\scripts\prepare_game.ps1 -PspSaves "E:\PSP\SAVEDATA"
@@ -38,7 +38,7 @@ You can omit `-Xdelta3Path` when `xdelta3` is on PATH. The patch is applied to a
 
 ## Optional mods on Windows
 
-In the Windows setup launcher, select patches before building. The legacy v1.1 launcher also offers **Optional Mods** after you build and close the game. The manager needs Python 3.11 or newer with Tkinter on PATH. The command-line installer works without Tkinter.
+Build the game once, close it, then select the title and choose **Optional Mods** in the Recompiler. The manager needs Python 3.11 or newer with Tkinter on PATH. The command-line installer works without Tkinter.
 
 | ID | Game | Content |
 | --- | --- | --- |
