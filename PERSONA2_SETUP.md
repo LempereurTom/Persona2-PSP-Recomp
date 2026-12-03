@@ -20,6 +20,16 @@
 
 ---
 
+### Portable SDL3 / FFmpeg folders (no MSYS2)
+The Windows launcher (`Persona2Recompiler.exe`) also detects dependency folders placed next to it or in its parent folder, so MSYS2 is not required:
+
+- `SDL3*` — an extracted SDL3 MinGW development package (`include/SDL3/SDL.h`, `lib/cmake/SDL3/SDL3Config.cmake`; the `x86_64-w64-mingw32` subfolder is also accepted).
+- `ffmpeg*` — an extracted shared FFmpeg build (`include/libavcodec/avcodec.h`, `lib/libavcodec.dll.a` or `lib/avcodec.lib`, `bin/*.dll`).
+
+The launcher passes the FFmpeg folder to CMake as `P2_FFMPEG_ROOT`. For manual builds, pass `-DP2_FFMPEG_ROOT=<prefix>` or set the `FFMPEG_ROOT` environment variable; the FFmpeg DLLs are then copied next to the game executable.
+
+---
+
 ## 2. Remaining Admin-UAC Prerequisites (Run Once in Elevated PowerShell)
 Two Windows-only GUI/MSVC dependencies require UAC elevation to install system-wide:
 

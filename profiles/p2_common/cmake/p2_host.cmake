@@ -10,6 +10,9 @@ set(P2_PSP_SAVE_SOURCES
     "${P2_PSP_SAVE_DEPS}/tiny_aes/aes.c")
 set_source_files_properties("${P2_PSP_SAVE_DEPS}/tiny_aes/aes.c" PROPERTIES LANGUAGE CXX)
 option(P2_COPY_WINDOWS_RUNTIME_DEPS "Stage MinGW runtime DLLs beside the Windows game executable" ON)
+# Optional standalone FFmpeg prefix (include/, lib/, bin/), e.g. a portable "win64-gpl-shared" build.
+# Falls back to the FFMPEG_ROOT environment variable, then to the compiler prefix and MSYS2 UCRT64.
+set(P2_FFMPEG_ROOT "$ENV{FFMPEG_ROOT}" CACHE PATH "Optional FFmpeg prefix used for ATRAC3/ATRAC3+ decoding")
 
 if(PSPRECOMP_BUILD_TESTS AND PSPRECOMP_BUILD_PROFILE_TESTS)
     add_executable(p2_display_schedule_tests "${P2_COMMON_HOST_DIR}/../tests/display_schedule_tests.cpp")
@@ -84,9 +87,17 @@ function(p2_configure_host_target target_name)
         endif()
     endif()
 
-    find_path(P2_FFMPEG_INCLUDE_DIR NAMES libavcodec/avcodec.h HINTS "${_p2_mingw_bin}/../include" "C:/msys64/ucrt64/include")
-    find_library(P2_AVCODEC_LIB NAMES avcodec HINTS "${_p2_mingw_bin}/../lib" "C:/msys64/ucrt64/lib")
-    find_library(P2_AVUTIL_LIB NAMES avutil HINTS "${_p2_mingw_bin}/../lib" "C:/msys64/ucrt64/lib")
+    set(_p2_ffmpeg_hints)
+    if(P2_FFMPEG_ROOT)
+        list(APPEND _p2_ffmpeg_hints "${P2_FFMPEG_ROOT}")
+    endif()
+    if(_p2_mingw_bin)
+        list(APPEND _p2_ffmpeg_hints "${_p2_mingw_bin}/..")
+    endif()
+    list(APPEND _p2_ffmpeg_hints "C:/msys64/ucrt64")
+    find_path(P2_FFMPEG_INCLUDE_DIR NAMES libavcodec/avcodec.h HINTS ${_p2_ffmpeg_hints} PATH_SUFFIXES include)
+    find_library(P2_AVCODEC_LIB NAMES avcodec HINTS ${_p2_ffmpeg_hints} PATH_SUFFIXES lib)
+    find_library(P2_AVUTIL_LIB NAMES avutil HINTS ${_p2_ffmpeg_hints} PATH_SUFFIXES lib)
     if(P2_FFMPEG_INCLUDE_DIR AND P2_AVCODEC_LIB AND P2_AVUTIL_LIB AND NOT ANDROID)
         target_include_directories(${target_name} PRIVATE "${P2_FFMPEG_INCLUDE_DIR}")
         target_link_libraries(${target_name} PRIVATE "${P2_AVCODEC_LIB}" "${P2_AVUTIL_LIB}")
@@ -170,11 +181,20 @@ function(p2_configure_host_target target_name)
 
     if(WIN32 AND MINGW AND P2_COPY_WINDOWS_RUNTIME_DEPS)
         get_filename_component(_p2_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        # Let FFmpeg DLLs from a standalone prefix (avcodec-*.dll, avutil-*.dll, ...) be staged as well.
+        set(_p2_dep_search_dirs "${_p2_mingw_bin}")
+        if(P2_AVCODEC_LIB)
+            get_filename_component(_p2_ffmpeg_lib_dir "${P2_AVCODEC_LIB}" DIRECTORY)
+            if(EXISTS "${_p2_ffmpeg_lib_dir}/../bin")
+                list(APPEND _p2_dep_search_dirs "${_p2_ffmpeg_lib_dir}/../bin")
+            endif()
+        endif()
+        string(REPLACE ";" "|" _p2_dep_search_dirs "${_p2_dep_search_dirs}")
         add_custom_command(TARGET ${target_name} POST_BUILD
             COMMAND ${CMAKE_COMMAND}
                 "-DTARGET_EXE=$<TARGET_FILE:${target_name}>"
                 "-DTARGET_DIR=$<TARGET_FILE_DIR:${target_name}>"
-                "-DSEARCH_DIRS=${_p2_mingw_bin}"
+                "-DSEARCH_DIRS=${_p2_dep_search_dirs}"
                 -P "${PROJECT_SOURCE_DIR}/profiles/p2_common/cmake/copy_win_deps.cmake"
             COMMENT "Copying Windows runtime DLL dependencies next to ${target_name}")
     endif()

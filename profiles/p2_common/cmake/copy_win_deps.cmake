@@ -5,6 +5,8 @@ endif()
 if(NOT DEFINED TARGET_EXE OR NOT EXISTS "${TARGET_EXE}")
     return()
 endif()
+# SEARCH_DIRS may use "|" as a separator so it survives add_custom_command argument quoting.
+string(REPLACE "|" ";" SEARCH_DIRS "${SEARCH_DIRS}")
 file(GET_RUNTIME_DEPENDENCIES
     EXECUTABLES "${TARGET_EXE}"
     RESOLVED_DEPENDENCIES_VAR _resolved
