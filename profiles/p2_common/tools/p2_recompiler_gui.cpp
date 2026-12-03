@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -117,6 +118,7 @@ struct ToolchainInfo {
     fs::path pspdecrypt_exe;
     fs::path sdl3_prefix;
     fs::path ucrt64_prefix;
+    fs::path ffmpeg_prefix;
     bool has_ffmpeg{false};
 };
 
@@ -373,6 +375,35 @@ std::wstring to_cmake_slashes(const std::wstring &s) {
     return out;
 }
 
+// Portable dependency folders (e.g. "SDL3", "SDL3-3.x", "ffmpeg-...-win64-gpl-shared") placed next to the
+// launcher or in its parent folder. Also looks one level inside for MinGW devel archives (x86_64-w64-mingw32).
+std::vector<fs::path> portable_dep_dirs(const fs::path &exe_dir, std::wstring_view prefix) {
+    std::vector<fs::path> out;
+    auto starts_with_ci = [&](const std::wstring &name) {
+        if (name.size() < prefix.size()) return false;
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            if (std::towlower(name[i]) != std::towlower(prefix[i])) return false;
+        }
+        return true;
+    };
+    for (const fs::path &root : {exe_dir, exe_dir.parent_path()}) {
+        if (!is_dir_ok(root)) continue;
+        std::error_code ec;
+        for (const auto &entry : fs::directory_iterator(root, ec)) {
+            std::error_code ec2;
+            if (!entry.is_directory(ec2) || !starts_with_ci(entry.path().filename().wstring())) continue;
+            out.push_back(entry.path());
+            out.push_back(entry.path() / "x86_64-w64-mingw32");
+        }
+    }
+    return out;
+}
+
+bool is_ffmpeg_dir(const fs::path &p) {
+    return is_file_ok(p / "include" / "libavcodec" / "avcodec.h") &&
+           (is_file_ok(p / "lib" / "libavcodec.dll.a") || is_file_ok(p / "lib" / "avcodec.lib"));
+}
+
 ToolchainInfo discover_toolchain(const fs::path &explicit_sdl = {}, const fs::path &explicit_decrypt = {}) {
     ToolchainInfo info;
     info.exe_dir = current_exe_dir();
@@ -410,8 +441,17 @@ ToolchainInfo discover_toolchain(const fs::path &explicit_sdl = {}, const fs::pa
 
     if (is_dir_ok(msys_ucrt)) {
         info.ucrt64_prefix = msys_ucrt;
-        info.has_ffmpeg = is_file_ok(info.ucrt64_prefix / "lib" / "libavcodec.dll.a") ||
-                          is_file_ok(info.ucrt64_prefix / "include" / "libavcodec" / "avcodec.h");
+    }
+    std::vector<fs::path> ffmpeg_cands;
+    if (!info.ucrt64_prefix.empty()) ffmpeg_cands.push_back(info.ucrt64_prefix);
+    if (!info.gxx_exe.empty()) ffmpeg_cands.push_back(info.gxx_exe.parent_path().parent_path());
+    for (const auto &c : portable_dep_dirs(info.exe_dir, L"ffmpeg")) ffmpeg_cands.push_back(c);
+    for (const auto &c : ffmpeg_cands) {
+        if (is_ffmpeg_dir(c)) {
+            info.ffmpeg_prefix = c;
+            info.has_ffmpeg = true;
+            break;
+        }
     }
 
     auto is_sdl_dir = [](const fs::path &p) {
@@ -431,6 +471,7 @@ ToolchainInfo discover_toolchain(const fs::path &explicit_sdl = {}, const fs::pa
                 if (name.rfind("SDL3", 0) == 0 && entry.is_directory()) sdl_cands.push_back(entry.path());
             }
         }
+        for (const auto &c : portable_dep_dirs(info.exe_dir, L"SDL3")) sdl_cands.push_back(c);
         if (!info.ucrt64_prefix.empty()) sdl_cands.push_back(info.ucrt64_prefix);
         for (const auto &c : sdl_cands) {
             if (is_sdl_dir(c)) {
@@ -465,6 +506,8 @@ std::wstring build_child_path_env(const ToolchainInfo &tc) {
     if (!tc.pspdecrypt_exe.empty()) append_dir(tc.pspdecrypt_exe.parent_path());
     append_dir(tc.exe_dir / "tools");
     if (!tc.ucrt64_prefix.empty()) append_dir(tc.ucrt64_prefix / "bin");
+    if (!tc.ffmpeg_prefix.empty()) append_dir(tc.ffmpeg_prefix / "bin");
+    if (!tc.sdl3_prefix.empty()) append_dir(tc.sdl3_prefix / "bin");
     const std::wstring cur = get_env_w(L"PATH");
     if (!cur.empty()) {
         if (!path_val.empty()) path_val += L";";
@@ -909,7 +952,8 @@ void run_build_worker(std::string profile, fs::path dump_path, fs::path dec_path
             L" -DPSPRECOMP_BUILD_RECOMPILER_GUI=OFF" +
             L" -DCMAKE_C_COMPILER=\"" + to_cmake_slashes((tc.gxx_exe.parent_path() / "gcc.exe").wstring()) + L"\"" +
             L" -DCMAKE_CXX_COMPILER=\"" + to_cmake_slashes(tc.gxx_exe.wstring()) + L"\"" +
-            (prefix_paths.empty() ? L"" : (L" -DCMAKE_PREFIX_PATH=\"" + to_cmake_slashes(prefix_paths) + L"\""));
+            (prefix_paths.empty() ? L"" : (L" -DCMAKE_PREFIX_PATH=\"" + to_cmake_slashes(prefix_paths) + L"\"")) +
+            (tc.ffmpeg_prefix.empty() ? L"" : (L" -DP2_FFMPEG_ROOT=\"" + to_cmake_slashes(tc.ffmpeg_prefix.wstring()) + L"\""));
 
         post_log("Configuring CMake...");
         if (run_process_capture(cfg_cmd, tc.source_root, child_path, 15, 5, "[2/5] Configuring CMake") != 0) {
@@ -1093,6 +1137,8 @@ void create_ui(HWND hwnd) {
     g_app.font_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
 
     auto make = [&](const wchar_t *cls, const wchar_t *txt, DWORD style, int x, int y, int w, int h, int id, HFONT f = nullptr) {
+        // SS_NOPREFIX: show '&' literally in labels instead of turning it into a mnemonic underline.
+        if (std::wstring_view(cls) == L"STATIC") style |= SS_NOPREFIX;
         HWND ctl = CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, hwnd,
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
         SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(f ? f : g_app.font_ui), TRUE);
@@ -1217,7 +1263,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetTextColor(hdc, kColText);
         SelectObject(hdc, g_app.font_title);
         RECT t_rc{28, 12, client.right - 28, 44};
-        DrawTextW(hdc, L"PERSONA 2  |  PSP STATIC RECOMPILER & PC LAUNCHER", -1, &t_rc, DT_LEFT | DT_SINGLELINE);
+        DrawTextW(hdc, L"PERSONA 2  |  PSP STATIC RECOMPILER & PC LAUNCHER", -1, &t_rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
         SetTextColor(hdc, kColGold);
         SelectObject(hdc, g_app.font_ui);
